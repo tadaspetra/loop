@@ -119,10 +119,44 @@ export async function transcribeRecordingFile(
   );
 
   try {
-    await runFfmpegImpl({
-      ffmpegPath: deps.ffmpegPath ?? ffmpegStatic ?? undefined,
-      args: ['-hide_banner', '-nostdin', '-i', sourcePath, '-vn', '-c:a', 'copy', '-y', tempAudioPath]
-    });
+    const ffmpegPath = deps.ffmpegPath ?? ffmpegStatic ?? undefined;
+    try {
+      await runFfmpegImpl({
+        ffmpegPath,
+        args: [
+          '-hide_banner',
+          '-nostdin',
+          '-i',
+          sourcePath,
+          '-vn',
+          '-c:a',
+          'copy',
+          '-y',
+          tempAudioPath
+        ]
+      });
+    } catch (copyError) {
+      // Imported MP4/MOV files usually carry AAC (or PCM), which WebM cannot
+      // hold, so the stream copy is rejected. Re-encode to Opus instead; the
+      // timeline still starts at 0, so word timestamps are unaffected.
+      console.warn('[transcription] Audio stream copy failed, re-encoding to Opus:', copyError);
+      await runFfmpegImpl({
+        ffmpegPath,
+        args: [
+          '-hide_banner',
+          '-nostdin',
+          '-i',
+          sourcePath,
+          '-vn',
+          '-c:a',
+          'libopus',
+          '-b:a',
+          '96k',
+          '-y',
+          tempAudioPath
+        ]
+      });
+    }
 
     const response = (await convertImpl({
       modelId: 'scribe_v2',

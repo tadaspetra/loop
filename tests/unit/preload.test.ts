@@ -100,6 +100,23 @@ describe('preload', () => {
     expect(electronAPI.getPathForFile({} as unknown as File)).toBe('');
   });
 
+  test('video import methods invoke the matching IPC channels', () => {
+    electronAPI.pickVideoFiles();
+    expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('media:pick-video-files');
+
+    electronAPI.probeVideo('/a.mp4');
+    expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('media:probe-video', '/a.mp4');
+
+    const opts = {
+      projectFolder: '/p',
+      takeId: 'take-1',
+      screenSourcePath: '/a.mp4',
+      cameraSourcePath: '/b.mov'
+    };
+    electronAPI.importVideoTake(opts);
+    expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('media:import-video-take', opts);
+  });
+
   test('requestMediaAccess invokes matching IPC channel', () => {
     electronAPI.requestMediaAccess('camera');
     expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('request-media-access', 'camera');

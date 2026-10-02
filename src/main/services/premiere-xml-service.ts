@@ -212,9 +212,11 @@ export function clipLocalKeyframesForSection(
 }
 
 /**
- * Scale the camera so that after a square center-crop (via the FCP Crop
- * effect on the clip), the visible square equals the scaled pipSize region.
- * Motion scale operates on the full source frame, so we divide by the shorter
+ * Scale the camera so that after a square center-crop, the visible square
+ * equals the scaled pipSize region. The crop itself is applied by the user in
+ * Premiere (Film Impact "Rounded Crop" preset — xmeml cannot carry
+ * third-party effects, so the export ships the camera uncropped). Motion
+ * scale operates on the full source frame, so we divide by the shorter
  * source dimension.
  */
 export function computeCameraPipScalePercent(
@@ -225,25 +227,6 @@ export function computeCameraPipScalePercent(
   const shorter = Math.min(cameraWidth, cameraHeight);
   if (shorter <= 0) return 100;
   return (pipSizeScaled / shorter) * 100;
-}
-
-export function computeSquareCropPercents(
-  cameraWidth: number,
-  cameraHeight: number
-): { left: number; right: number; top: number; bottom: number } {
-  if (cameraWidth <= 0 || cameraHeight <= 0) {
-    return { left: 0, right: 0, top: 0, bottom: 0 };
-  }
-  const shorter = Math.min(cameraWidth, cameraHeight);
-  const horizontalTrim = Math.max(0, (cameraWidth - shorter) / cameraWidth) * 100;
-  const verticalTrim = Math.max(0, (cameraHeight - shorter) / cameraHeight) * 100;
-  const half = (value: number) => value / 2;
-  return {
-    left: half(horizontalTrim),
-    right: half(horizontalTrim),
-    top: half(verticalTrim),
-    bottom: half(verticalTrim)
-  };
 }
 
 /**
@@ -363,25 +346,10 @@ function emitCameraFilter(
   cameraHeight: number
 ): string {
   const { canvasW, canvasH } = input;
-  const squareCrop = computeSquareCropPercents(cameraWidth, cameraHeight);
 
   const scaleKfs: string[] = [];
   const centerKfs: string[] = [];
   const opacityKfs: string[] = [];
-  const cropLeftKfs: string[] = [];
-  const cropRightKfs: string[] = [];
-  const cropTopKfs: string[] = [];
-  const cropBottomKfs: string[] = [];
-
-  // Crop only changes when the camera toggles between PiP (square crop) and
-  // fullscreen (no crop). When it stays constant we emit a single static Crop
-  // value with no keyframes so the editor can simply delete the Crop filter to
-  // recover the full, uncropped camera frame.
-  const cropForKf = (kf: ClipLocalKeyframe) =>
-    kf.cameraFullscreen ? { left: 0, right: 0, top: 0, bottom: 0 } : squareCrop;
-  const cropVaries = localKeyframes.some(
-    (kf) => kf.cameraFullscreen !== localKeyframes[0]?.cameraFullscreen
-  );
 
   for (const kf of localKeyframes) {
     const geom = cameraGeomAt(kf, input, cameraWidth, cameraHeight);
@@ -397,14 +365,6 @@ function emitCameraFilter(
     scaleKfs.push(numericKeyframeXml(kf.frame, geom.scalePct));
     centerKfs.push(centerKeyframeXml(kf.frame, horiz, vert));
     opacityKfs.push(numericKeyframeXml(kf.frame, kf.pipVisible ? 100 : 0));
-
-    if (cropVaries) {
-      const crop = cropForKf(kf);
-      cropLeftKfs.push(numericKeyframeXml(kf.frame, crop.left, 4));
-      cropRightKfs.push(numericKeyframeXml(kf.frame, crop.right, 4));
-      cropTopKfs.push(numericKeyframeXml(kf.frame, crop.top, 4));
-      cropBottomKfs.push(numericKeyframeXml(kf.frame, crop.bottom, 4));
-    }
   }
 
   const first = localKeyframes[0];
@@ -420,7 +380,6 @@ function emitCameraFilter(
     cameraHeight
   );
   const firstOpacity = first ? (first.pipVisible ? 100 : 0) : 100;
-  const firstCrop = first ? cropForKf(first) : squareCrop;
 
   const basicMotion =
     `      <effect>\n` +
@@ -472,54 +431,16 @@ function emitCameraFilter(
     `        </parameter>\n` +
     `      </effect>`;
 
-  // FCP7 Crop is a filter/matte, not a motion fixed-effect. Premiere skips the
-  // effect if the category/type are wrong (we previously mis-classified it,
-  // which left the camera uncropped and made the PiP "float" off the corner).
-  const crop =
-    `      <effect>\n` +
-    `        <name>Crop</name>\n` +
-    `        <effectid>crop</effectid>\n` +
-    `        <effectcategory>Matte</effectcategory>\n` +
-    `        <effecttype>filter</effecttype>\n` +
-    `        <mediatype>video</mediatype>\n` +
-    `        <parameter>\n` +
-    `          <parameterid>left</parameterid>\n` +
-    `          <name>Left</name>\n` +
-    `          <valuemin>0</valuemin>\n` +
-    `          <valuemax>100</valuemax>\n` +
-    `          <value>${firstCrop.left.toFixed(4)}</value>\n` +
-    `${cropLeftKfs.join('\n')}\n` +
-    `        </parameter>\n` +
-    `        <parameter>\n` +
-    `          <parameterid>right</parameterid>\n` +
-    `          <name>Right</name>\n` +
-    `          <valuemin>0</valuemin>\n` +
-    `          <valuemax>100</valuemax>\n` +
-    `          <value>${firstCrop.right.toFixed(4)}</value>\n` +
-    `${cropRightKfs.join('\n')}\n` +
-    `        </parameter>\n` +
-    `        <parameter>\n` +
-    `          <parameterid>top</parameterid>\n` +
-    `          <name>Top</name>\n` +
-    `          <valuemin>0</valuemin>\n` +
-    `          <valuemax>100</valuemax>\n` +
-    `          <value>${firstCrop.top.toFixed(4)}</value>\n` +
-    `${cropTopKfs.join('\n')}\n` +
-    `        </parameter>\n` +
-    `        <parameter>\n` +
-    `          <parameterid>bottom</parameterid>\n` +
-    `          <name>Bottom</name>\n` +
-    `          <valuemin>0</valuemin>\n` +
-    `          <valuemax>100</valuemax>\n` +
-    `          <value>${firstCrop.bottom.toFixed(4)}</value>\n` +
-    `${cropBottomKfs.join('\n')}\n` +
-    `        </parameter>\n` +
-    `      </effect>`;
-
+  // No Crop filter: the square PiP crop (plus corner rounding) is applied by
+  // the user in Premiere via a Film Impact "Rounded Crop" preset. xmeml cannot
+  // express that third-party effect (Premiere's own FCP XML exporter reports
+  // it as "not translated"), and emitting the stock Crop alongside it would
+  // just be a filter the user has to delete on every camera clip. The Basic
+  // Motion scale is still authored assuming the square crop — see
+  // computeCameraPipScalePercent.
   return (
     `    <filter>\n${basicMotion}\n    </filter>\n` +
-    `    <filter>\n${opacity}\n    </filter>\n` +
-    `    <filter>\n${crop}\n    </filter>`
+    `    <filter>\n${opacity}\n    </filter>`
   );
 }
 

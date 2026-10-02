@@ -4,24 +4,26 @@ import { vi } from 'vitest';
 
 import {
   buildCameraVideoConstraints,
+  buildDesktopCaptureFallbackConstraints,
+  buildDisplayMediaVideoConstraints,
   buildMicrophoneConstraints,
   classifyRecorderFailure,
   computeCameraVideoBitsPerSecond,
   createAudioOnlyRecordingStream,
   createCameraRecordingStream,
   createScreenRecordingStream,
+  describeSystemAudioOption,
   finalizeStreamedRecording,
   getRecorderOptions,
   getRecorderFinalizeTimeoutMs,
   getRecorderTimesliceMs,
   getSupportedRecorderMimeType,
   isOverconstrainedError,
-  PREVIEW_FPS_IDLE,
-  PREVIEW_FPS_RECORDING,
   RECORDER_FINALIZE_TIMEOUT_MS,
   RECORDER_MIME_CANDIDATES,
   RECORDER_TIMESLICE_MS,
-  shouldRenderPreviewFrame
+  SCREEN_CAPTURE_MAX_HEIGHT,
+  SCREEN_CAPTURE_MAX_WIDTH
 } from '../../src/renderer/features/recording/recorder-utils';
 
 describe('recorder-utils', () => {
@@ -234,14 +236,74 @@ describe('recorder-utils', () => {
     expect(getRecorderFinalizeTimeoutMs()).toBe(60_000);
   });
 
-  test('throttles preview updates more aggressively while recording', () => {
-    expect(PREVIEW_FPS_IDLE).toBe(30);
-    expect(PREVIEW_FPS_RECORDING).toBe(12);
-    expect(shouldRenderPreviewFrame(0, 0, true)).toBe(true);
-    expect(shouldRenderPreviewFrame(40, 0, false)).toBe(true);
-    expect(shouldRenderPreviewFrame(40, 20, false)).toBe(false);
-    expect(shouldRenderPreviewFrame(110, 20, true)).toBe(true);
-    expect(shouldRenderPreviewFrame(90, 20, true)).toBe(false);
+  test('caps screen capture at the H.264 software encoder pixel limit', () => {
+    // OpenH264 (Chromium's software fallback when hardware H.264 encode is
+    // unavailable, e.g. 5K displays) rejects frames over 9,437,184 pixels.
+    // Both maxes together bound the downscaled area at exactly that limit,
+    // so a 5120x2880 Retina screen records instead of failing with no data.
+    expect(SCREEN_CAPTURE_MAX_WIDTH * SCREEN_CAPTURE_MAX_HEIGHT).toBeLessThanOrEqual(9_437_184);
+    expect(buildDisplayMediaVideoConstraints()).toEqual({
+      frameRate: { ideal: 30, max: 30 },
+      width: { max: SCREEN_CAPTURE_MAX_WIDTH },
+      height: { max: SCREEN_CAPTURE_MAX_HEIGHT }
+    });
+  });
+
+  test('applies the same capture cap on the video-only desktop fallback path', () => {
+    expect(buildDesktopCaptureFallbackConstraints('screen:1:0')).toEqual({
+      audio: false,
+      video: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: 'screen:1:0',
+          minFrameRate: 30,
+          maxFrameRate: 30,
+          maxWidth: SCREEN_CAPTURE_MAX_WIDTH,
+          maxHeight: SCREEN_CAPTURE_MAX_HEIGHT
+        }
+      }
+    });
+  });
+
+  test('offers desktop loopback system audio for screen/window sources', () => {
+    expect(describeSystemAudioOption('screen:1:0', 'Entire screen')).toEqual({
+      available: true,
+      label: 'System audio — Entire screen'
+    });
+    expect(describeSystemAudioOption('window:42:0', '  Slack  ')).toEqual({
+      available: true,
+      label: 'System audio — Slack'
+    });
+  });
+
+  test('falls back to a generic system audio label when the screen label is empty', () => {
+    expect(describeSystemAudioOption('screen:1:0')).toEqual({
+      available: true,
+      label: 'System audio'
+    });
+    expect(describeSystemAudioOption('screen:1:0', '   ')).toEqual({
+      available: true,
+      label: 'System audio'
+    });
+  });
+
+  test('marks system audio unavailable for capture devices and missing sources', () => {
+    expect(describeSystemAudioOption('device:abc123', 'HDMI Capture')).toEqual({
+      available: false,
+      label: 'Unavailable for capture devices'
+    });
+    expect(describeSystemAudioOption('', 'Entire screen')).toEqual({
+      available: false,
+      label: 'No screen selected'
+    });
+    expect(describeSystemAudioOption(null)).toEqual({
+      available: false,
+      label: 'No screen selected'
+    });
+    expect(describeSystemAudioOption(undefined)).toEqual({
+      available: false,
+      label: 'No screen selected'
+    });
   });
 
   test('creates a camera-only recording stream with video tracks only when no mic is provided', () => {

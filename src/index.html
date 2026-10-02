@@ -114,6 +114,13 @@
         </button>
         <span id="timer" class="hidden text-sm text-neutral-500 font-mono tabular-nums">00:00</span>
         <button
+          id="importVideoBtn"
+          class="hidden btn btn-secondary px-3 py-1.5"
+          title="Add a screen recording and/or camera video recorded elsewhere (or drag them onto the window)"
+        >
+          Import video
+        </button>
+        <button
           id="editorExportPremiereBtn"
           class="hidden btn btn-secondary px-4 py-1.5 font-medium text-center min-w-[140px]"
           title="Export a Premiere Pro-compatible .xml with ProRes media"
@@ -139,17 +146,10 @@
           <div>
             <label class="form-label mb-1">Screen</label>
             <select id="screenSource" class="field w-full px-2.5 py-1.5"></select>
-            <label class="mt-1.5 flex items-center gap-2 text-xs text-neutral-400 cursor-pointer">
-              <input type="checkbox" id="systemAudioCheckbox" class="accent-neutral-400" />
-              <span>Include system audio</span>
-            </label>
           </div>
           <div>
-            <label class="form-label mb-1">Mode</label>
-            <select id="screenFit" class="field w-full px-2.5 py-1.5">
-              <option value="fill">Fill</option>
-              <option value="fit">Fit</option>
-            </select>
+            <label class="form-label mb-1">System Audio</label>
+            <select id="systemAudioSource" class="field w-full px-2.5 py-1.5"></select>
           </div>
           <div>
             <label class="form-label mb-1">Camera</label>
@@ -166,21 +166,6 @@
 
         <!-- Settings -->
         <div id="settingsPanel" class="space-y-3">
-          <div class="flex items-center gap-2">
-            <span id="folderPath" class="text-xs truncate flex-1 text-neutral-500">Not set</span>
-            <button
-              id="openFolderBtn"
-              class="hidden btn btn-secondary px-2 py-1 rounded-md text-xs"
-            >
-              Open
-            </button>
-            <button
-              id="pickFolderBtn"
-              class="hidden btn btn-secondary px-2 py-1 rounded-md text-xs"
-            >
-              Browse
-            </button>
-          </div>
           <label class="flex items-start gap-2 text-xs text-neutral-400 cursor-pointer select-none">
             <input
               id="contentProtectionToggle"
@@ -198,54 +183,81 @@
         </div>
       </div>
 
-      <!-- Right side: preview + controls -->
-      <div class="flex-1 flex flex-col gap-3 min-w-0 min-h-0">
-        <!-- Preview -->
-        <div
-          class="flex-1 bg-black overflow-hidden relative flex items-center justify-center rounded-xl border border-neutral-800 min-h-0"
-        >
-          <canvas id="compositeCanvas" class="w-full h-full object-contain"></canvas>
+      <!-- Right side: raw source previews. Recording captures each source
+           as-is; layout (fill/fit, PiP) is decided later in the editor. -->
+      <div class="flex-1 flex gap-3 min-w-0 min-h-0">
+        <!-- Screen source + its system audio -->
+        <div class="flex-1 flex flex-col gap-2 min-w-0 min-h-0">
           <div
-            id="noPreview"
-            class="absolute inset-0 flex items-center justify-center text-neutral-600"
+            class="flex-1 bg-black overflow-hidden relative flex items-center justify-center rounded-xl border border-neutral-800 min-h-0"
           >
-            Select a source to start preview
-          </div>
-        </div>
-
-        <!-- Hidden video elements for feeding the canvas -->
-        <video id="screenVideo" autoplay muted playsinline class="hidden"></video>
-        <video id="cameraVideo" autoplay muted playsinline class="hidden"></video>
-
-        <!-- Audio meter -->
-        <div class="flex items-center gap-3">
-          <span class="text-xs font-medium text-neutral-500 uppercase tracking-wider w-10"
-            >Mic</span
-          >
-          <div class="flex-1 bg-neutral-900 rounded-full h-2 overflow-hidden">
+            <video
+              id="screenVideo"
+              autoplay
+              muted
+              playsinline
+              class="w-full h-full object-contain"
+            ></video>
             <div
-              id="audioMeter"
-              class="bg-emerald-500 h-full rounded-full transition-all duration-75"
-              style="width: 0%"
-            ></div>
+              id="screenPreviewEmpty"
+              class="absolute inset-0 flex items-center justify-center text-neutral-600"
+            >
+              No screen selected
+            </div>
+            <span
+              class="absolute top-2 left-2 text-[10px] font-medium uppercase tracking-wider text-neutral-400 bg-neutral-950/70 px-1.5 py-0.5 rounded"
+              >Screen</span
+            >
           </div>
-        </div>
-        <div id="systemAudioMeterRow" class="hidden flex items-center gap-3">
-          <span class="text-xs font-medium text-neutral-500 uppercase tracking-wider w-10"
-            >System</span
-          >
-          <div class="flex-1 bg-neutral-900 rounded-full h-2 overflow-hidden">
-            <div
-              id="systemAudioMeter"
-              class="bg-sky-500 h-full rounded-full transition-all duration-75"
-              style="width: 0%"
-            ></div>
+          <div class="flex items-center gap-3">
+            <span class="text-xs font-medium text-neutral-500 uppercase tracking-wider w-14"
+              >System</span
+            >
+            <div class="flex-1 bg-neutral-900 rounded-full h-2 overflow-hidden">
+              <div
+                id="systemAudioMeter"
+                class="bg-sky-500 h-full rounded-full transition-all duration-75"
+                style="width: 0%"
+              ></div>
+            </div>
           </div>
         </div>
 
-        <div class="text-[11px] text-neutral-600 text-center">
-          <span class="text-neutral-500">⌫</span> toggle segment deletion ·
-          <span class="text-neutral-500">Esc</span> deselect
+        <!-- Camera source + its microphone -->
+        <div class="flex-1 flex flex-col gap-2 min-w-0 min-h-0">
+          <div
+            class="flex-1 bg-black overflow-hidden relative flex items-center justify-center rounded-xl border border-neutral-800 min-h-0"
+          >
+            <video
+              id="cameraVideo"
+              autoplay
+              muted
+              playsinline
+              class="w-full h-full object-contain"
+            ></video>
+            <div
+              id="cameraPreviewEmpty"
+              class="absolute inset-0 flex items-center justify-center text-neutral-600"
+            >
+              No camera selected
+            </div>
+            <span
+              class="absolute top-2 left-2 text-[10px] font-medium uppercase tracking-wider text-neutral-400 bg-neutral-950/70 px-1.5 py-0.5 rounded"
+              >Camera</span
+            >
+          </div>
+          <div class="flex items-center gap-3">
+            <span class="text-xs font-medium text-neutral-500 uppercase tracking-wider w-14"
+              >Mic</span
+            >
+            <div class="flex-1 bg-neutral-900 rounded-full h-2 overflow-hidden">
+              <div
+                id="audioMeter"
+                class="bg-emerald-500 h-full rounded-full transition-all duration-75"
+                style="width: 0%"
+              ></div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -491,6 +503,15 @@
           <div
             class="flex items-center gap-2 px-2 py-1 border border-neutral-800 rounded-lg bg-neutral-900"
           >
+            <label for="editorScreenFit" class="text-xs text-neutral-400">Mode</label>
+            <select id="editorScreenFit" class="field px-2 py-1 text-xs">
+              <option value="fill">Fill</option>
+              <option value="fit">Fit</option>
+            </select>
+          </div>
+          <div
+            class="flex items-center gap-2 px-2 py-1 border border-neutral-800 rounded-lg bg-neutral-900"
+          >
             <label for="editorBgZoomInput" class="text-xs text-neutral-400">Zoom</label>
             <input
               id="editorBgZoomInput"
@@ -538,7 +559,8 @@
           <span class="text-neutral-500">F</span> fullscreen ·
           <span class="text-neutral-500">I</span> image ·
           <span class="text-neutral-500">← →</span> seek ·
-          <span class="text-neutral-500">⌫</span> delete section · drag image to section
+          <span class="text-neutral-500">⌫</span> delete section · drag image to section · drop
+          videos to import
         </div>
       </div>
     </div>
@@ -573,6 +595,98 @@
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- External video import dialog -->
+    <div
+      id="videoImportOverlay"
+      class="hidden fixed inset-0 bg-neutral-950/80 backdrop-blur-md flex items-center justify-center z-50 p-4"
+    >
+      <div
+        class="max-w-lg w-full bg-neutral-900 border border-neutral-800 rounded-xl p-6 space-y-4 shadow-2xl"
+      >
+        <div>
+          <h2 class="text-lg font-semibold">Import video</h2>
+          <p class="text-xs text-neutral-400 mt-1">
+            Add a screen recording and, optionally, a camera video as a new take at the end of the
+            timeline. The files are copied into the project; your originals are never changed. Both
+            videos should start at the same moment.
+          </p>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div
+            id="videoImportScreenSlot"
+            data-import-slot="screen"
+            role="button"
+            tabindex="0"
+            class="rounded-lg border border-dashed border-neutral-700 hover:border-neutral-500 p-3 min-h-[104px] cursor-pointer flex flex-col gap-1 transition-colors"
+          >
+            <div class="flex items-center justify-between">
+              <span class="form-label">Screen</span>
+              <button
+                id="videoImportScreenClear"
+                type="button"
+                class="hidden text-[11px] text-neutral-500 hover:text-neutral-200"
+              >
+                Remove
+              </button>
+            </div>
+            <div id="videoImportScreenName" class="text-sm text-neutral-200 break-all"></div>
+            <div id="videoImportScreenMeta" class="text-[11px] text-neutral-500"></div>
+          </div>
+          <div
+            id="videoImportCameraSlot"
+            data-import-slot="camera"
+            role="button"
+            tabindex="0"
+            class="rounded-lg border border-dashed border-neutral-700 hover:border-neutral-500 p-3 min-h-[104px] cursor-pointer flex flex-col gap-1 transition-colors"
+          >
+            <div class="flex items-center justify-between">
+              <span class="form-label">Camera (optional)</span>
+              <button
+                id="videoImportCameraClear"
+                type="button"
+                class="hidden text-[11px] text-neutral-500 hover:text-neutral-200"
+              >
+                Remove
+              </button>
+            </div>
+            <div id="videoImportCameraName" class="text-sm text-neutral-200 break-all"></div>
+            <div id="videoImportCameraMeta" class="text-[11px] text-neutral-500"></div>
+          </div>
+        </div>
+        <div class="flex items-center gap-3">
+          <button
+            id="videoImportSwapBtn"
+            type="button"
+            class="btn btn-secondary px-2.5 py-1 text-xs"
+            title="Swap screen and camera"
+          >
+            Swap
+          </button>
+          <label class="ml-auto flex items-center gap-2 text-xs text-neutral-400">
+            <span class="uppercase tracking-wider text-neutral-500">Audio</span>
+            <select id="videoImportAudio" class="field px-2 py-1 text-xs"></select>
+          </label>
+        </div>
+        <div id="videoImportStatus" class="hidden text-xs text-neutral-400"></div>
+        <div class="flex gap-2 justify-end pt-1">
+          <button id="videoImportCancelBtn" type="button" class="btn btn-secondary px-3.5 py-1.5">
+            Cancel
+          </button>
+          <button id="videoImportConfirmBtn" type="button" class="btn btn-primary px-3.5 py-1.5">
+            Add to timeline
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Window-wide drop hint while dragging video files -->
+    <div
+      id="videoDropHint"
+      class="hidden fixed inset-3 z-40 pointer-events-none rounded-2xl border-2 border-dashed border-blue-500/60 bg-neutral-950/70 flex items-center justify-center"
+    >
+      <div class="text-sm text-neutral-200">Drop screen and camera videos to import</div>
     </div>
 
     <script type="module" src="./renderer/app.ts"></script>

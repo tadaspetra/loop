@@ -51,33 +51,40 @@ Acceptance criteria:
 ### B1. Source enumeration
 
 - App enumerates desktop/window sources from Electron and media input devices from browser APIs.
+- System audio appears as its own read-only source field: it always resolves to the desktop loopback mix of the selected screen (Chromium exposes no per-app choice) and shows as unavailable for capture-card (`device:`) sources, which bypass the loopback path.
 
 Acceptance criteria:
 
 - Screen/camera/mic selectors populate with defaults when available.
 - No-device scenarios do not crash; controls remain disabled safely.
+- The System Audio field tracks the selected screen source and disables itself for capture devices.
 
 ### B2. Live preview
 
-- Composite preview draws screen (fit/fill) and optional camera PiP.
+- The recording screen previews the raw sources, not a composite: one tile for the screen (with its system-audio level meter) and one for the camera (with the mic level meter). Layout decisions (fill/fit, PiP) belong to the editor.
 
 Acceptance criteria:
 
-- Preview loop starts only when stream exists.
-- Switching source/fit mode updates preview without stale tracks.
+- Each tile shows its live stream when a source is selected and an empty state otherwise.
+- Switching sources updates the tiles without stale tracks.
 
 ### B3. Recording
 
 - Recording captures screen (always) and optional camera streams, both with selected audio input.
+- System audio is always recorded for desktop sources (loopback track on the screen file); if loopback fails the recording continues video-only with a visible warning.
 
 Acceptance criteria:
 
 - Record/stop toggles UI state, timer, selector locks, and output files.
-- Screen capture uses stable 30fps canvas path.
 - Recorders prefer H.264 (`video/webm; codecs=h264`) so encoding stays
   hardware-accelerated at 4K: realtime software VP9 silently dropped camera
   output to ~9fps on 4K takes. VP9/VP8 remain as runtime fallbacks.
 - Screen capture requests a 30fps floor (`minFrameRate`) on desktop sources.
+- Screen capture is capped at 4096×2304 (both the loopback and video-only
+  fallback paths): Chromium's OpenH264 software fallback rejects frames over
+  9,437,184 pixels, so an uncapped 5K Retina display (5120×2880) fails the
+  recorder outright. The cap downscales the full frame (never crops) and sits
+  above the 2560×1440 export ceiling, so delivered quality is unaffected.
 - Camera capture demands a hard 30fps floor (`frameRate.min`) at up to 4K, so
   a camera that offers 4K only below 30fps negotiates down in resolution, not
   frame rate; if a device rejects the floor outright the camera reopens
@@ -87,12 +94,30 @@ Acceptance criteria:
   from a mic on an audio interface lands the voice on one channel and silence
   on the other, which plays in one ear and sounds quiet downstream.
 
+### B4. Import external videos
+
+- A screen recording and/or a camera video recorded outside the app can be added as a new take, either by dragging the files onto the window (recording or timeline view) or via the header's "Import video" button.
+- An import dialog shows a Screen slot and an optional Camera slot. Dropped files are placed by file-name hints (`webcam`, `facecam`, `camera`, whole-word `cam`/`face` → camera; `screen`, `display`, `desktop`, `monitor` → screen), otherwise screen first. Each slot accepts its own drop or click-to-browse, and a Swap button exchanges them.
+- Each chosen file is probed read-only (ffmpeg) for duration, dimensions, and audio; the Audio picker offers only choices backed by a real audio track: camera mic (default when the camera has audio), screen video audio, camera mic + screen sound (screen audio mixed as system audio), or none.
+- On confirm, the files are copied into the project folder as `import-<takeId>-screen|camera.<ext>` (temp name, then rename; existing files are never overwritten) and the take is appended to the timeline as one full-length section, persisted, and queued for screen/camera proxies. Transcribe & Cut, Remove Bad Takes, render, and Premiere export then work as for recorded takes.
+- Images dropped on the screen track still attach to that section; videos dropped anywhere open the import dialog.
+
+Acceptance criteria:
+
+- Source files are only read, never modified, moved, or deleted; a failed import removes only the copies it created.
+- Supported containers: `.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`. Files without a video stream, missing files, directories, relative paths, and the same file in both slots are rejected with a visible message before anything is copied.
+- A screen video is required; the camera is optional.
+- Take duration is the shorter of the two files, so neither stream is read past its end; a length difference over 2s is reported after import.
+- Both files are assumed to start at the same moment (recorder start offsets are 0). There is no automatic sync between independently recorded files.
+- Transcription falls back to an Opus re-encode when the take's audio codec (e.g. AAC in MP4/MOV) cannot be stream-copied into WebM.
+
 ## C. Transcript And Trim
 
 ### C1. On-demand Transcribe & Cut and Remove Bad Takes
 
 - Stopping a recording puts the take on the timeline immediately as one full-length section — no transcription and no network call in the stop flow.
-- The timeline toolbar's "Transcribe & Cut" button batch-transcribes the target take's mic audio (audio-only file, or audio extracted from the camera file via ffmpeg stream copy) with ElevenLabs Scribe in the main process, groups word timestamps into speech segments, and replaces the take's timeline sections with speech-cut (silence-removed) sections. It also stores the spoken word tokens on the take (`transcriptSegments`, persisted in `project.json`, recording-time coords) so bad-take detection and restore can run later without re-transcribing. It does not remove repeated takes.
+- The timeline toolbar's "Transcribe & Cut" button batch-transcribes every audio layer of the target take in parallel with ElevenLabs Scribe in the main process: the voice (audio-only mic file, the camera file, or the screen file itself for screen-only imports and legacy takes) and, when the take carries system audio in a separate screen file, that screen audio too. Audio is extracted via ffmpeg stream copy, falling back to an Opus re-encode for containers WebM cannot hold (imported MP4/MOV AAC). Speech on any layer is grouped into speech segments and the take's timeline sections are replaced with speech-cut (silence-removed) sections, so screen speech (a demo video) is kept even when the mic is quiet. Voice words are stored on the take as `transcriptSegments` and screen-audio words as `systemAudioTranscriptSegments` (both persisted in `project.json`, recording-time coords), so bad-take detection and restore run later without re-transcribing; bad-take detection only reads the voice words, and screen-audio words are protected from removal. If only the screen-audio layer fails, the cut still applies on the voice with a visible warning. It does not remove repeated takes.
+- The transcript panel labels each line with the layer it was heard on (Screen, Camera, or Mic badge; sky-blue for the voice like the mic waveform, gray for screen system audio). A section shows one line per layer whose words fall inside it (a word belongs to the section holding its midpoint). Removed-take rows carry the voice layer's badge. Sections of takes never transcribed on demand show their stored text unlabeled.
 - The separate "Remove Bad Takes" button detects bad takes in the stored transcript and removes their ranges from the take's current sections surgically — kept sections are only trimmed or split, so silence cuts and manual edits survive. Cut-created piece edges snap inward to the nearest protected content (words, in-session system-audio activity, or — for takes recorded in an earlier app session — audible ranges derived from the decoded system-audio waveform envelope) plus padding, so a kept piece never opens with the dead air that sat between a flub and its retry, and pieces that are pure inter-flub silence are dropped. With that complete protection set it also sweeps pre-existing silent slivers (word-less, sound-less sections ≤ 1.5s) left by earlier removals; longer silent sections stay, since a long pause may be deliberate. Only when a system-audio take has neither activity ranges nor a decoded envelope does the cleanup fall back to plain padded bounds, so screen sound is never trimmed on word evidence alone. It requires a prior Transcribe & Cut. Detection is the union of two deterministic local detectors plus an optional LLM pass:
   - the conservative exact-prefix repeated-take detector (unchanged, `mistake-detection.ts`);
   - a restart-cluster detector (`restart-detection.ts`) keyed on Scribe's cutoff markers (`--`, `...`): speech ending cut off contains a bad take when a nearby retry (silence hops up to 4s, other aborted attempts may sit between, and the retry may itself end cut off in a chained flub) restarts the same thought — at least 4 shared opening tokens (stutter repeats collapsed, fillers dropped) and at least 60% of the flubbed words reappearing in the retry, which must materially continue. The retry's opening is matched at every word position inside the cut-off unit and the rightmost match wins, so when a good final take of one section flows without a pause into a flubbed start of the next section, only the flubbed tail is removed (word-precise with word-level stored tokens; coarse legacy transcripts fall back to whole-unit removal). This catches rephrased retries, stutter restarts, and slower re-records that exact-prefix matching misses; because removal is an explicit, restorable action, it is deliberately more assertive than the conservative detector.
@@ -239,7 +264,7 @@ Acceptance criteria:
 - The placement is stored as `settings.screenTransform` (`{x, y, scale}`:
   center in 1920×1080 authoring space, scale relative to the aspect-fit
   size); `null` keeps the legacy `screenFitMode` behavior.
-- Selecting Fill/Fit in the Mode select clears the transform.
+- Selecting Fill/Fit in the editor toolbar Mode select clears the transform. Fill/Fit is authored only in the editor; the recording screen has no mode control because recording always captures the raw source.
 - Layer grabbing is disabled while a zoomed section uses drag-to-pan or while
   the camera is fullscreen over the frame.
 - While dragging, the editor zooms out to a workspace view: the 16:9 frame
@@ -262,9 +287,18 @@ Acceptance criteria:
   legacy projects without a transform produce unchanged filter graphs.
 - Premiere export expresses the placement as Basic Motion scale/center on the
   screen clip in the 1920×1080 sequence, composed with background zoom/pan.
-- The camera PiP imports into Premiere with square corners (no rounding).
-  Rounded-corner mattes via xmeml were attempted and intentionally reverted —
-  see the Premiere xmeml notes in `AGENTS.md` before re-attempting.
+- The camera clip exports uncropped (Basic Motion + Opacity only, no Crop
+  filter). The square PiP crop and rounded corners are applied by the user in
+  Premiere with a saved Film Impact "Rounded Crop" effect preset — xmeml
+  cannot carry third-party effects, so it cannot be emitted from the export.
+  Preset values: Left/Right = `(1 - shorterSide/longerSide) / 2 × 100` for a
+  landscape camera (21.875% each side for 16:9), Top/Bottom 0, radius to
+  taste. Until the preset is applied, the PiP shows the full camera frame.
+  Camera-fullscreen keyframes still work via Basic Motion scale, but a static
+  preset keeps its crop during fullscreen — keyframe the preset's crop to 0
+  at those cuts if a project uses fullscreen. Rounded-corner mattes via xmeml
+  were attempted and intentionally reverted — see the Premiere xmeml notes in
+  `AGENTS.md` before re-attempting in-XML cropping.
 
 ## F. Render/Export
 

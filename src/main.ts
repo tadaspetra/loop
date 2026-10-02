@@ -27,6 +27,7 @@ import { transcribeRecordingFile } from './main/services/transcription-service';
 import { detectRetakesWithLlm } from './main/services/retake-llm-service';
 import * as proxyService from './main/services/proxy-service';
 import * as recordingService from './main/services/recording-service';
+import { importVideoTake, probeVideoSource } from './main/services/media-import-service';
 
 let win: BrowserWindow | null = null;
 
@@ -54,6 +55,8 @@ registerIpcHandlers({
   detectRetakesWithLlm,
   proxyService,
   recordingService,
+  importVideoTake: (opts) => importVideoTake(opts),
+  probeVideoSource: (sourcePath) => probeVideoSource(sourcePath),
   setPendingDisplayMediaSource
 });
 

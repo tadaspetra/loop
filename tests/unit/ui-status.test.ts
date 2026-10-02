@@ -4,6 +4,7 @@ import {
   bannerToneClasses,
   exportButtonClass,
   hasStatusText,
+  ipcErrorMessage,
   mediaInitFailureNotice,
   previewStreamErrorMessage,
   statusToneTextClass
@@ -112,5 +113,23 @@ describe('mediaInitFailureNotice', () => {
 
   test('duplicate kinds are collapsed', () => {
     expect(mediaInitFailureNotice(['camera', 'camera'])).toBe(mediaInitFailureNotice(['camera']));
+  });
+});
+
+describe('ipcErrorMessage', () => {
+  test('strips the Electron remote-method prefix', () => {
+    expect(
+      ipcErrorMessage(
+        new Error(
+          'Error invoking remote method \'media:import-video-take\': Error: "a.mp4" has no video stream'
+        )
+      )
+    ).toBe('"a.mp4" has no video stream');
+  });
+
+  test('passes plain messages and non-Error values through', () => {
+    expect(ipcErrorMessage(new Error('disk full'))).toBe('disk full');
+    expect(ipcErrorMessage('boom')).toBe('boom');
+    expect(ipcErrorMessage(undefined)).toBe('');
   });
 });

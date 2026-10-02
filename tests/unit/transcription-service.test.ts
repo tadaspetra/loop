@@ -129,10 +129,36 @@ describe('main/services/transcription-service', () => {
       })
     });
 
-    await expect(transcribeRecordingFile({ sourcePath }, deps)).rejects.toThrow(
-      /ffmpeg exploded/
-    );
+    await expect(transcribeRecordingFile({ sourcePath }, deps)).rejects.toThrow(/ffmpeg exploded/);
+    // One copy attempt plus one re-encode attempt, then give up.
+    expect(deps.runFfmpegImpl).toHaveBeenCalledTimes(2);
     expect(deps.convertImpl).not.toHaveBeenCalled();
+  });
+
+  test('re-encodes to Opus when the audio codec cannot be stream-copied into WebM', async () => {
+    // Imported MP4/MOV files usually carry AAC, which WebM rejects on copy.
+    const sourcePath = makeTempSource();
+    const attempts: string[][] = [];
+    const { deps, convertCalls } = makeDeps({
+      runFfmpegImpl: vi.fn(async (opts: { args?: string[] } = {}) => {
+        const args = opts.args || [];
+        attempts.push(args);
+        if (args.includes('copy')) {
+          throw new Error('Only VP8 or VP9 or AV1 video and Vorbis or Opus audio');
+        }
+        fs.writeFileSync(args[args.length - 1], Buffer.from('opus-audio'));
+        return { stderr: '' };
+      }) as TranscriptionDeps['runFfmpegImpl']
+    });
+
+    await transcribeRecordingFile({ sourcePath }, deps);
+
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(expect.arrayContaining(['-vn', '-c:a', 'libopus']));
+    // Same temp target both times, so the upload and cleanup paths are unchanged.
+    expect(attempts[1][attempts[1].length - 1]).toBe(attempts[0][attempts[0].length - 1]);
+    expect(convertCalls).toHaveLength(1);
+    expect(fs.existsSync(attempts[1][attempts[1].length - 1])).toBe(false);
   });
 
   test('rejects when the source file does not exist', async () => {

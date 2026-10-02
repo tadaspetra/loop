@@ -1,8 +1,5 @@
 // @ts-nocheck
-import {
-  extractSpokenWordTokens,
-  normalizeTranscriptText
-} from './features/transcript/transcript-utils';
+import { normalizeTranscriptText } from './features/transcript/transcript-utils';
 import {
   buildSegmentsFromWords,
   getTranscriptionTimeoutMs
@@ -44,9 +41,13 @@ import {
   resolveCameraPlaybackTargetTime
 } from './features/timeline/camera-sync';
 import {
+  buildSectionLayerTranscripts,
   replaceTakeSections,
+  resolveTakeTranscriptLayers,
   resolveTargetTakeId,
-  resolveTranscriptionSource
+  resolveTranscriptionSources,
+  toTakeLocalWords,
+  transcriptLayerLabel
 } from './features/timeline/transcribe-cut';
 import { resolvePlaybackAdvance } from './features/timeline/playback-advance';
 import { getTakePlaybackSources } from './features/timeline/take-playback-sources';
@@ -72,6 +73,8 @@ import {
 } from './features/timeline/audio-balance';
 import {
   buildCameraVideoConstraints,
+  buildDesktopCaptureFallbackConstraints,
+  buildDisplayMediaVideoConstraints,
   buildMicrophoneConstraints,
   classifyRecorderFailure,
   finalizeStreamedRecording,
@@ -79,7 +82,7 @@ import {
   getRecorderOptions,
   getRecorderTimesliceMs,
   isOverconstrainedError,
-  shouldRenderPreviewFrame,
+  describeSystemAudioOption,
   createAudioOnlyRecordingStream,
   createCameraRecordingStream,
   createScreenRecordingStream
@@ -108,12 +111,22 @@ import {
 import { drawMirroredImage, getCenteredSquareCropRect } from './features/camera/camera-render';
 import { cleanupAllMedia } from './features/media-cleanup';
 import {
+  assignImportSlots,
+  describeImportDurationMismatch,
+  describeSkippedImportFiles,
+  getImportAudioChoices,
+  isVideoFileName,
+  pickImportAudioChoice,
+  resolveImportAudio
+} from './features/import/video-import';
+import {
   CONTENT_PROTECTION_ERROR_MESSAGE,
   DEVICE_ENUMERATION_ERROR_MESSAGE,
   PROJECT_SAVE_ERROR_MESSAGE,
   bannerToneClasses,
   exportButtonClass,
   hasStatusText,
+  ipcErrorMessage,
   mediaInitFailureNotice,
   previewStreamErrorMessage,
   statusToneTextClass
@@ -140,23 +153,18 @@ const exportAudioPresetSelect = document.getElementById('exportAudioPreset');
 const exportVideoPresetControl = document.getElementById('exportVideoPresetControl');
 const exportVideoPresetSelect = document.getElementById('exportVideoPreset');
 const screenSelect = document.getElementById('screenSource');
-const screenFitSelect = document.getElementById('screenFit');
-const systemAudioCheckbox = document.getElementById('systemAudioCheckbox');
+const systemAudioSelect = document.getElementById('systemAudioSource');
 const cameraSelect = document.getElementById('cameraSource');
 const audioSelect = document.getElementById('audioSource');
-const canvas = document.getElementById('compositeCanvas');
-const ctx = canvas.getContext('2d');
 const screenVideo = document.getElementById('screenVideo');
 const cameraVideo = document.getElementById('cameraVideo');
-const noPreview = document.getElementById('noPreview');
+const screenPreviewEmpty = document.getElementById('screenPreviewEmpty');
+const cameraPreviewEmpty = document.getElementById('cameraPreviewEmpty');
 const audioMeter = document.getElementById('audioMeter');
 const systemAudioMeter = document.getElementById('systemAudioMeter');
-const systemAudioMeterRow = document.getElementById('systemAudioMeterRow');
 const recordBtn = document.getElementById('recordBtn');
+const importVideoBtn = document.getElementById('importVideoBtn');
 const timerEl = document.getElementById('timer');
-const folderPathEl = document.getElementById('folderPath');
-const openFolderBtn = document.getElementById('openFolderBtn');
-const pickFolderBtn = document.getElementById('pickFolderBtn');
 const contentProtectionToggle = document.getElementById('contentProtectionToggle');
 const recordingView = document.getElementById('recordingView');
 const recordingNoticeEl = document.getElementById('recordingNotice');
@@ -183,6 +191,7 @@ const editorPlayBtn = document.getElementById('editorPlayBtn');
 const editorSplitBtn = document.getElementById('editorSplitBtn');
 const editorToggleCamBtn = document.getElementById('editorToggleCamBtn');
 const editorCamFullBtn = document.getElementById('editorCamFullBtn');
+const editorScreenFitSelect = document.getElementById('editorScreenFit');
 const editorBgZoomInput = document.getElementById('editorBgZoomInput');
 const editorBgZoomValue = document.getElementById('editorBgZoomValue');
 const editorApplyFutureBtn = document.getElementById('editorApplyFutureBtn');
@@ -380,8 +389,6 @@ let startTime = 0;
 let audioContext = null;
 let analyser = null;
 let meterRAF = null;
-let drawRAF = null;
-let lastCompositeDrawAt = 0;
 let saveFolder = '';
 let hideFromRecording = 'true';
 let activeProjectPath = '';
@@ -427,8 +434,6 @@ function resetMediaRefsAfterCleanup() {
   audioContext = null;
   analyser = null;
   meterRAF = null;
-  drawRAF = null;
-  lastCompositeDrawAt = 0;
   micSourceNode = null;
   mediaInitialized = false;
   screenVideo.srcObject = null;
@@ -445,7 +450,6 @@ function cleanupRendererMediaResources() {
     screenRecInterval,
     timerInterval,
     audioContext,
-    drawRAF,
     meterRAF,
     cancelEditorDrawLoop,
     stopAudioMeter
@@ -708,8 +712,6 @@ const CAMERA_RESYNC_COOLDOWN_MS = 1500;
 // suppressed.
 const CAMERA_POST_SEEK_GRACE_MS = 600;
 
-canvas.width = CANVAS_W;
-canvas.height = CANVAS_H;
 editorCanvas.width = CANVAS_W;
 editorCanvas.height = CANVAS_H;
 
@@ -1066,6 +1068,7 @@ function updateWorkspaceHeader() {
   );
   recordBtn.classList.toggle('hidden', activeWorkspaceView !== 'recording');
   timerEl.classList.toggle('hidden', activeWorkspaceView !== 'recording');
+  importVideoBtn.classList.toggle('hidden', !isVideoImportAvailable());
   exportAudioPresetControl.classList.toggle('hidden', !showTimelineTools);
   exportAudioPresetControl.classList.toggle('flex', showTimelineTools);
   exportVideoPresetControl.classList.toggle('hidden', !showTimelineTools);
@@ -1186,10 +1189,6 @@ function setWorkspaceView(nextView) {
     clearMediaIdleTimer();
     if (!mediaInitialized) void ensureMediaInitialized();
     updatePreview();
-  } else if (drawRAF) {
-    cancelAnimationFrame(drawRAF);
-    drawRAF = null;
-    lastCompositeDrawAt = 0;
   }
 
   if (!showRecording && mediaInitialized && !recording && !mediaIdleTimer) {
@@ -1250,15 +1249,17 @@ function buildProjectSavePayload() {
   return {
     ...activeProject,
     settings: {
-      screenFitMode: screenFitSelect.value || 'fill',
+      screenFitMode:
+        (editorState?.screenFitMode ?? activeProject.settings?.screenFitMode) === 'fit'
+          ? 'fit'
+          : 'fill',
       screenTransform: editorState
         ? (editorState.screenTransform ?? null)
         : (activeProject.settings?.screenTransform ?? null),
       hideFromRecording: hideFromRecording === 'true',
       exportAudioPreset: normalizeExportAudioPreset(exportAudioPresetSelect.value),
       exportVideoPreset: normalizeExportVideoPreset(exportVideoPresetSelect.value),
-      pipSize: editorState?.pipSize || PIP_SIZE,
-      systemAudioEnabled: !!systemAudioCheckbox?.checked
+      pipSize: editorState?.pipSize || PIP_SIZE
     },
     timeline: getProjectTimelineSnapshot()
   };
@@ -1280,8 +1281,6 @@ async function persistProjectNow() {
         activeProjectPath = result.projectPath;
         activeProject = result.project;
         saveFolder = activeProjectPath;
-        folderPathEl.textContent = activeProjectPath;
-        openFolderBtn.classList.toggle('hidden', !activeProjectPath);
         updateWorkspaceHeader();
         await window.electronAPI.projectSetLast(expectedProjectPath);
       }
@@ -1700,13 +1699,8 @@ async function activateProject(projectPath, project, preferredView = 'recording'
   activeProjectPath = projectPath;
   activeProject = project;
   saveFolder = projectPath;
-  folderPathEl.textContent = projectPath;
-  openFolderBtn.classList.remove('hidden');
-  screenFitSelect.value = project.settings?.screenFitMode === 'fit' ? 'fit' : 'fill';
+  editorScreenFitSelect.value = project.settings?.screenFitMode === 'fit' ? 'fit' : 'fill';
   hideFromRecording = project.settings?.hideFromRecording === false ? 'false' : 'true';
-  if (systemAudioCheckbox) {
-    systemAudioCheckbox.checked = project.settings?.systemAudioEnabled === true;
-  }
   exportAudioPresetSelect.value = normalizeExportAudioPreset(project.settings?.exportAudioPreset);
   exportVideoPresetSelect.value = normalizeExportVideoPreset(project.settings?.exportVideoPreset);
   await syncContentProtection();
@@ -2069,7 +2063,40 @@ function collectRemovedTakesByTake() {
   return removedByTake;
 }
 
-function buildRemovedTakeRow(takeId, removed) {
+// Badge colors follow the timeline's audio tracks: the voice is sky blue
+// like the mic waveform, screen system audio neutral gray like its track.
+const TRANSCRIPT_LAYER_BADGE_CLASS = {
+  voice: 'border-sky-500/40 text-sky-300/90',
+  system: 'border-neutral-600 text-neutral-400'
+};
+
+function buildTranscriptLayerBadge(role, label) {
+  const badge = document.createElement('span');
+  badge.className = `shrink-0 text-[10px] leading-4 px-1.5 rounded border font-medium ${TRANSCRIPT_LAYER_BADGE_CLASS[role] || TRANSCRIPT_LAYER_BADGE_CLASS.system}`;
+  badge.textContent = label;
+  badge.title = `Heard on the ${label.toLowerCase()} audio layer`;
+  return badge;
+}
+
+function buildLayerTranscriptLine({ role, label, text }, textClass) {
+  const line = document.createElement('div');
+  line.className = 'mt-1 flex items-start gap-2';
+  line.appendChild(buildTranscriptLayerBadge(role, label));
+  const body = document.createElement('span');
+  body.className = `text-sm leading-snug ${textClass}`;
+  body.textContent = text;
+  line.appendChild(body);
+  return line;
+}
+
+function buildPlainTranscriptLine(transcript, textClass) {
+  const text = document.createElement('div');
+  text.className = `mt-1 text-sm leading-snug ${textClass}`;
+  text.textContent = transcript || 'No transcript captured for this section.';
+  return text;
+}
+
+function buildRemovedTakeRow(takeId, removed, voiceLayer) {
   const row = document.createElement('div');
   row.className =
     'w-full text-left rounded-lg px-3 py-2 border border-dashed border-neutral-800 opacity-70';
@@ -2091,12 +2118,20 @@ function buildRemovedTakeRow(takeId, removed) {
   header.appendChild(meta);
   header.appendChild(restoreBtn);
 
-  const text = document.createElement('div');
-  text.className = 'mt-1 text-sm leading-snug text-neutral-600 line-through';
-  text.textContent = removed.text;
-
   row.appendChild(header);
-  row.appendChild(text);
+  if (voiceLayer) {
+    row.appendChild(
+      buildLayerTranscriptLine(
+        { role: 'voice', label: transcriptLayerLabel(voiceLayer.layer), text: removed.text },
+        'text-neutral-600 line-through'
+      )
+    );
+  } else {
+    const text = document.createElement('div');
+    text.className = 'mt-1 text-sm leading-snug text-neutral-600 line-through';
+    text.textContent = removed.text;
+    row.appendChild(text);
+  }
   return row;
 }
 
@@ -2118,17 +2153,36 @@ function renderSectionTranscriptList() {
     sections: editorState.sections,
     removedByTake: hideRemovedEntries ? new Map() : removedByTake
   });
+  const layersByTake = new Map();
+  for (const take of activeProject?.takes || []) {
+    if (take?.id) layersByTake.set(take.id, resolveTakeTranscriptLayers(take));
+  }
 
   editorSectionTranscriptList.innerHTML = '';
   for (const entry of entries) {
     if (entry.kind === 'removed') {
-      editorSectionTranscriptList.appendChild(buildRemovedTakeRow(entry.takeId, entry.removed));
+      // Removed takes come from the voice words.
+      const voiceLayer = (layersByTake.get(entry.takeId) || []).find(
+        (layer) => layer.role === 'voice'
+      );
+      editorSectionTranscriptList.appendChild(
+        buildRemovedTakeRow(entry.takeId, entry.removed, voiceLayer)
+      );
       continue;
     }
     const section = entry.section;
     const inSelection = editorState.selectedSectionIds?.has(section.id);
     const selected = inSelection || section.id === editorState.selectedSectionId;
     const transcript = normalizeTranscriptText(section.transcript);
+    const takeLayers = layersByTake.get(section.takeId) || [];
+    const layerLines =
+      takeLayers.length > 0
+        ? buildSectionLayerTranscripts({
+            sourceStart: Number(section.sourceStart),
+            sourceEnd: Number(section.sourceEnd),
+            layers: takeLayers
+          })
+        : [];
 
     const row = document.createElement('button');
     row.type = 'button';
@@ -2139,12 +2193,23 @@ function renderSectionTranscriptList() {
     meta.className = 'text-xs text-neutral-500 font-mono tabular-nums';
     meta.textContent = `${section.label} (${formatTime(section.start)} - ${formatTime(section.end)})`;
 
-    const text = document.createElement('div');
-    text.className = `mt-1 text-sm leading-snug ${transcript ? 'text-neutral-300' : 'text-neutral-600 italic'}`;
-    text.textContent = transcript || 'No transcript captured for this section.';
-
     row.appendChild(meta);
-    row.appendChild(text);
+    if (layerLines.length > 0) {
+      for (const line of layerLines) {
+        row.appendChild(buildLayerTranscriptLine(line, 'text-neutral-300'));
+      }
+    } else if (takeLayers.length > 0) {
+      // Transcribed take, but no words fall inside this section.
+      row.appendChild(buildPlainTranscriptLine('', 'text-neutral-600 italic'));
+    } else {
+      // Never transcribed on demand: show whatever text the section carries.
+      row.appendChild(
+        buildPlainTranscriptLine(
+          transcript,
+          transcript ? 'text-neutral-300' : 'text-neutral-600 italic'
+        )
+      );
+    }
     row.addEventListener('click', () => {
       selectEditorSection(section.id);
       // Look the section up fresh: cut/remove/undo wholesale-replace the
@@ -2828,6 +2893,7 @@ function resetDeviceSelects(placeholder = 'None') {
     opt.textContent = placeholder;
     select.appendChild(opt);
   }
+  refreshSystemAudioOptions();
 }
 
 async function enumerateDevices() {
@@ -2896,6 +2962,7 @@ async function enumerateDevices() {
   else if (screenSelect.options.length > 1) screenSelect.selectedIndex = 1;
   if (cameraSelect.options.length > 1) cameraSelect.selectedIndex = 1;
   if (audioSelect.options.length > 1) audioSelect.selectedIndex = 1;
+  refreshSystemAudioOptions();
 }
 
 async function updateScreenStream() {
@@ -2909,14 +2976,13 @@ async function updateScreenStream() {
   stopSystemAudioMeter();
 
   const sourceId = screenSelect.value;
+  refreshSystemAudioOptions();
   if (!sourceId) return;
-
-  const wantsSystemAudio = !!systemAudioCheckbox?.checked;
 
   if (sourceId.startsWith('device:')) {
     // Capture devices (e.g. HDMI capture cards) never expose desktop audio via
-    // the Chromium loopback path; fall back to the device's own audio input
-    // when the user enabled system audio on a capture device.
+    // the Chromium loopback path, so they are the one source type recorded
+    // without system audio.
     const deviceId = sourceId.slice('device:'.length);
     // frameRate stays `ideal` (not min) here: HDMI capture devices can be
     // locked to 25/50fps modes and a hard min would fail to open them.
@@ -2929,15 +2995,16 @@ async function updateScreenStream() {
         frameRate: { ideal: 30 }
       }
     });
-  } else if (wantsSystemAudio) {
-    // Electron's display-media handler resolves this call to a desktop source
-    // plus a loopback audio track. We must register the pending source id in
-    // main before calling getDisplayMedia so the handler knows which screen
-    // the user picked.
+  } else {
+    // System audio is always recorded alongside desktop sources. Electron's
+    // display-media handler resolves this call to a desktop source plus a
+    // loopback audio track. We must register the pending source id in main
+    // before calling getDisplayMedia so the handler knows which screen the
+    // user picked.
     try {
       await window.electronAPI.prepareDisplayMedia({ sourceId });
       screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 30 } },
+        video: buildDisplayMediaVideoConstraints(),
         audio: true
       });
       // Loopback worked this time: retire any stale "system audio
@@ -2955,33 +3022,29 @@ async function updateScreenStream() {
       const decision = classifyRecorderFailure('system-audio', 'screen');
       showRecordingNotice(decision.userMessage, 'warning');
       systemAudioFallbackNoticeShown = true;
-      screenStream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          mandatory: {
-            chromeMediaSource: 'desktop',
-            chromeMediaSourceId: sourceId,
-            minFrameRate: 30,
-            maxFrameRate: 30
-          }
-        }
-      });
+      screenStream = await navigator.mediaDevices.getUserMedia(
+        buildDesktopCaptureFallbackConstraints(sourceId)
+      );
     }
-  } else {
-    screenStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        mandatory: {
-          chromeMediaSource: 'desktop',
-          chromeMediaSourceId: sourceId,
-          minFrameRate: 30,
-          maxFrameRate: 30
-        }
-      }
-    });
   }
   screenVideo.srcObject = screenStream;
   startSystemAudioMeter(screenStream);
+}
+
+// Keeps the read-only System Audio source field in sync with the selected
+// screen. Chromium exposes a single desktop loopback mix, so the field always
+// resolves to exactly one option (or an "unavailable" state).
+function refreshSystemAudioOptions() {
+  if (!systemAudioSelect) return;
+  const sourceId = screenSelect.value;
+  const sourceLabel = screenSelect.selectedOptions?.[0]?.textContent || '';
+  const option = describeSystemAudioOption(sourceId, sourceLabel);
+  systemAudioSelect.innerHTML = '';
+  const opt = document.createElement('option');
+  opt.value = option.available ? 'loopback' : '';
+  opt.textContent = option.label;
+  systemAudioSelect.appendChild(opt);
+  systemAudioSelect.disabled = !option.available;
 }
 
 async function updateCameraStream() {
@@ -3053,45 +3116,15 @@ async function updateAudioStream() {
   startAudioMeter(audioStream);
 }
 
+// The recording screen previews each raw source directly (no fill/fit or PiP
+// compositing — layout is an editing-stage decision); the <video> elements
+// already carry the live streams, so this only toggles the empty states.
 function updatePreview() {
-  const hasAny = screenStream || cameraStream;
-  noPreview.classList.toggle('hidden', !!hasAny);
-  recordBtn.disabled = !hasAny || !saveFolder;
-
-  if (drawRAF) cancelAnimationFrame(drawRAF);
-  lastCompositeDrawAt = 0;
-  if (hasAny) drawComposite();
-}
-
-function drawComposite(now = performance.now()) {
-  if (!shouldRenderPreviewFrame(now, lastCompositeDrawAt, recording)) {
-    drawRAF = requestAnimationFrame(drawComposite);
-    return;
-  }
-
-  lastCompositeDrawAt = now;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-
-  const hasScreen = screenStream && screenVideo.videoWidth;
-  const hasCamera = cameraStream && cameraVideo.videoWidth;
-
-  const drawScreen = screenFitSelect.value === 'fill' ? drawFill : drawFit;
-
-  if (hasScreen && hasCamera) {
-    drawScreen(ctx, screenVideo, 0, 0, CANVAS_W, CANVAS_H);
-    const pipW = PIP_SIZE;
-    const pipH = pipW;
-    const pipX = CANVAS_W - pipW - PIP_MARGIN;
-    const pipY = CANVAS_H - pipH - PIP_MARGIN;
-    drawPip(ctx, cameraVideo, pipX, pipY, pipW, pipH);
-  } else if (hasScreen) {
-    drawScreen(ctx, screenVideo, 0, 0, CANVAS_W, CANVAS_H);
-  } else if (hasCamera) {
-    drawFit(ctx, cameraVideo, 0, 0, CANVAS_W, CANVAS_H);
-  }
-
-  drawRAF = requestAnimationFrame(drawComposite);
+  const hasScreen = !!screenStream;
+  const hasCamera = !!cameraStream;
+  screenPreviewEmpty.classList.toggle('hidden', hasScreen);
+  cameraPreviewEmpty.classList.toggle('hidden', hasCamera);
+  recordBtn.disabled = (!hasScreen && !hasCamera) || !saveFolder;
 }
 
 function getSourceWidth(source) {
@@ -3271,11 +3304,7 @@ function startSystemAudioMeter(stream) {
   stopSystemAudioMeter();
   const audioTracks =
     stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
-  if (audioTracks.length === 0) {
-    if (systemAudioMeterRow) systemAudioMeterRow.classList.add('hidden');
-    return;
-  }
-  if (systemAudioMeterRow) systemAudioMeterRow.classList.remove('hidden');
+  if (audioTracks.length === 0) return;
 
   try {
     systemAudioContext = new AudioContext();
@@ -3703,7 +3732,7 @@ async function startRecording() {
   recordBtn.classList.replace('bg-red-600', 'bg-neutral-700');
   recordBtn.classList.replace('hover:bg-red-700', 'hover:bg-neutral-600');
   screenSelect.disabled = true;
-  if (systemAudioCheckbox) systemAudioCheckbox.disabled = true;
+  if (systemAudioSelect) systemAudioSelect.disabled = true;
   cameraSelect.disabled = true;
   audioSelect.disabled = true;
 
@@ -3929,7 +3958,8 @@ async function recoverOrphansForProject(projectPath) {
               proxyPath: null,
               cameraProxyPath: null,
               sections,
-              transcriptSegments: []
+              transcriptSegments: [],
+              systemAudioTranscriptSegments: []
             });
           }
 
@@ -4458,7 +4488,7 @@ async function stopRecordingImpl() {
   recordBtn.classList.replace('bg-neutral-700', 'bg-red-600');
   recordBtn.classList.replace('hover:bg-neutral-600', 'hover:bg-red-700');
   screenSelect.disabled = false;
-  if (systemAudioCheckbox) systemAudioCheckbox.disabled = false;
+  refreshSystemAudioOptions();
   cameraSelect.disabled = false;
   audioSelect.disabled = false;
   timerEl.textContent = '00:00';
@@ -4542,7 +4572,8 @@ async function stopRecordingImpl() {
         audioStartOffsetMs: recorderStartOffsetsMs.audio,
         systemAudioSegments: [...systemAudioActivitySegments],
         sections: sectionsForTimeline,
-        transcriptSegments: []
+        transcriptSegments: [],
+        systemAudioTranscriptSegments: []
       });
     }
 
@@ -4650,12 +4681,6 @@ function updateTimer() {
 // ===== Editor =====
 
 function enterEditor(rawSections, opts = {}) {
-  // Stop live preview while timeline is active.
-  if (drawRAF) {
-    cancelAnimationFrame(drawRAF);
-    drawRAF = null;
-  }
-  lastCompositeDrawAt = 0;
   cancelEditorDrawLoop();
 
   // Reset timeline zoom
@@ -4712,7 +4737,8 @@ function enterEditor(rawSections, opts = {}) {
     selectedSectionIds: new Set(
       [opts.selectedSectionId || sections[0]?.id || null].filter(Boolean)
     ),
-    screenFitMode: opts.screenFitMode || screenFitSelect.value,
+    screenFitMode:
+      opts.screenFitMode || (activeProject?.settings?.screenFitMode === 'fit' ? 'fit' : 'fill'),
     screenTransform: normalizeScreenTransform(
       opts.screenTransform !== undefined
         ? opts.screenTransform
@@ -4725,7 +4751,7 @@ function enterEditor(rawSections, opts = {}) {
     sourceWidth: opts.sourceWidth || null,
     sourceHeight: opts.sourceHeight || null
   };
-  screenFitSelect.value = editorState.screenFitMode === 'fit' ? 'fit' : 'fill';
+  editorScreenFitSelect.value = editorState.screenFitMode === 'fit' ? 'fit' : 'fill';
   updateSectionZoomControls();
 
   const referencedTakeIds = new Set(sections.map((s) => s.takeId).filter(Boolean));
@@ -6181,8 +6207,16 @@ async function importImageToSection(sourcePath, section) {
   }
 }
 
+function isVideoDrag(e) {
+  return Array.from(e.dataTransfer?.items || []).some((item) =>
+    String(item.type || '').startsWith('video/')
+  );
+}
+
 editorScreenTrack.addEventListener('dragover', (e) => {
   if (!editorState || editorState.rendering) return;
+  // Videos import as a new take (window-level handler), not into a section.
+  if (isVideoDrag(e)) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = 'copy';
   const bandEl = e.target.closest?.('[data-section-id]');
@@ -6236,6 +6270,469 @@ editorImageBtn.addEventListener('click', async () => {
   if (!filePath) return;
 
   await importImageToSection(filePath, section);
+});
+
+// ===== External video import (screen and/or camera recorded elsewhere) =====
+
+const videoImportOverlay = document.getElementById('videoImportOverlay');
+const videoImportSlotEls = {
+  screen: document.getElementById('videoImportScreenSlot'),
+  camera: document.getElementById('videoImportCameraSlot')
+};
+const videoImportNameEls = {
+  screen: document.getElementById('videoImportScreenName'),
+  camera: document.getElementById('videoImportCameraName')
+};
+const videoImportMetaEls = {
+  screen: document.getElementById('videoImportScreenMeta'),
+  camera: document.getElementById('videoImportCameraMeta')
+};
+const videoImportClearEls = {
+  screen: document.getElementById('videoImportScreenClear'),
+  camera: document.getElementById('videoImportCameraClear')
+};
+const videoImportSwapBtn = document.getElementById('videoImportSwapBtn');
+const videoImportAudioSelect = document.getElementById('videoImportAudio');
+const videoImportStatusEl = document.getElementById('videoImportStatus');
+const videoImportCancelBtn = document.getElementById('videoImportCancelBtn');
+const videoImportConfirmBtn = document.getElementById('videoImportConfirmBtn');
+const videoDropHint = document.getElementById('videoDropHint');
+
+const VIDEO_IMPORT_AUDIO_LABELS = {
+  camera: 'Camera mic',
+  screen: 'Screen video audio',
+  both: 'Camera mic + screen sound',
+  none: 'No audio'
+};
+
+// { slots: { screen, camera }, probes: Map<path, probe|{pending}|{error}>,
+//   audioChoice, audioChosenByUser, busy, status: { text, tone } }
+let videoImportState = null;
+
+function isVideoImportAvailable() {
+  return (
+    !!activeProjectPath &&
+    !recording &&
+    !stopRecordingInFlight &&
+    (activeWorkspaceView === 'recording' || activeWorkspaceView === 'timeline') &&
+    !editorState?.rendering
+  );
+}
+
+function isVideoImportOpen() {
+  return !!videoImportState;
+}
+
+function getDroppedFilePaths(dataTransfer) {
+  return Array.from(dataTransfer?.files || [])
+    .map(
+      (file) =>
+        (typeof window.electronAPI.getPathForFile === 'function' &&
+          window.electronAPI.getPathForFile(file)) ||
+        file.path ||
+        ''
+    )
+    .filter(Boolean);
+}
+
+function getVideoImportAvailability() {
+  const { slots, probes } = videoImportState;
+  const screenProbe = slots.screen ? probes.get(slots.screen) : null;
+  const cameraProbe = slots.camera ? probes.get(slots.camera) : null;
+  return {
+    hasCamera: !!slots.camera,
+    screenHasAudio: !!screenProbe?.hasAudio,
+    cameraHasAudio: !!cameraProbe?.hasAudio
+  };
+}
+
+function describeImportProbe(probe) {
+  if (!probe || probe.pending) return 'Checking…';
+  if (probe.error) return probe.error;
+  if (!probe.hasVideo) return 'No video stream — cannot import';
+  const parts = [];
+  if (probe.durationSec > 0) parts.push(formatTime(probe.durationSec));
+  if (probe.width && probe.height) parts.push(`${probe.width}×${probe.height}`);
+  parts.push(probe.hasAudio ? 'has audio' : 'no audio');
+  return parts.join(' · ');
+}
+
+function isImportProbeUsable(probe) {
+  return !!probe && !probe.pending && !probe.error && probe.hasVideo;
+}
+
+function renderVideoImport() {
+  if (!videoImportState) return;
+  const { slots, probes, busy, status } = videoImportState;
+
+  for (const slot of ['screen', 'camera']) {
+    const filePath = slots[slot];
+    const probe = filePath ? probes.get(filePath) : null;
+    videoImportNameEls[slot].textContent = filePath
+      ? filePath.split(/[\\/]/).pop()
+      : slot === 'screen'
+        ? 'Drop a video or click to choose'
+        : 'Drop a camera video or click to choose';
+    videoImportNameEls[slot].classList.toggle('text-neutral-500', !filePath);
+    videoImportMetaEls[slot].textContent = filePath ? describeImportProbe(probe) : '';
+    videoImportMetaEls[slot].className = `text-[11px] ${
+      filePath && probe && !probe.pending && !isImportProbeUsable(probe)
+        ? 'text-red-400'
+        : 'text-neutral-500'
+    }`;
+    videoImportClearEls[slot].classList.toggle('hidden', !filePath || busy);
+    videoImportSlotEls[slot].classList.toggle('border-neutral-500', !!filePath);
+    videoImportSlotEls[slot].classList.toggle('pointer-events-none', busy);
+  }
+
+  const availability = getVideoImportAvailability();
+  const choices = getImportAudioChoices(availability);
+  videoImportState.audioChoice = pickImportAudioChoice(
+    videoImportState.audioChoice,
+    videoImportState.audioChosenByUser,
+    availability
+  );
+  videoImportAudioSelect.replaceChildren(
+    ...choices.map((choice) => {
+      const option = document.createElement('option');
+      option.value = choice;
+      option.textContent =
+        choice === 'screen' && !slots.camera ? 'From the video' : VIDEO_IMPORT_AUDIO_LABELS[choice];
+      option.selected = choice === videoImportState.audioChoice;
+      return option;
+    })
+  );
+  videoImportAudioSelect.disabled = busy;
+
+  videoImportSwapBtn.disabled = busy || (!slots.screen && !slots.camera);
+  const screenReady = !!slots.screen && isImportProbeUsable(probes.get(slots.screen));
+  const cameraReady = !slots.camera || isImportProbeUsable(probes.get(slots.camera));
+  videoImportConfirmBtn.disabled = busy || !screenReady || !cameraReady;
+  videoImportConfirmBtn.textContent = busy ? 'Importing…' : 'Add to timeline';
+  videoImportCancelBtn.disabled = busy;
+
+  let statusText = status?.text || '';
+  let statusTone = status?.tone || 'neutral';
+  if (!statusText && !slots.screen && slots.camera) {
+    statusText = 'A screen video is required. Use Swap if the camera clip is your main video.';
+  }
+  videoImportStatusEl.textContent = statusText;
+  videoImportStatusEl.className = `text-xs ${statusToneTextClass(statusTone)}`;
+  videoImportStatusEl.classList.toggle('hidden', !statusText);
+}
+
+function probeVideoImportSlots() {
+  if (!videoImportState) return;
+  const state = videoImportState;
+  for (const filePath of [state.slots.screen, state.slots.camera]) {
+    if (!filePath || state.probes.has(filePath)) continue;
+    state.probes.set(filePath, { pending: true });
+    window.electronAPI
+      .probeVideo(filePath)
+      .then((probe) => state.probes.set(filePath, probe))
+      .catch((error) =>
+        state.probes.set(filePath, { error: ipcErrorMessage(error) || 'Could not read this file' })
+      )
+      .finally(() => {
+        if (videoImportState === state) renderVideoImport();
+      });
+  }
+}
+
+function openVideoImport(paths = [], target) {
+  if (!isVideoImportAvailable()) return;
+  if (editorState?.playing) editorPause();
+  if (!videoImportState) {
+    videoImportState = {
+      slots: { screen: null, camera: null },
+      probes: new Map(),
+      audioChoice: null,
+      audioChosenByUser: false,
+      busy: false,
+      status: null
+    };
+  }
+  if (videoImportState.busy) return;
+  videoImportState.slots = assignImportSlots(paths, videoImportState.slots, target);
+  const skipped = describeSkippedImportFiles(paths);
+  videoImportState.status = skipped ? { text: skipped, tone: 'warning' } : null;
+  videoImportOverlay.classList.remove('hidden');
+  probeVideoImportSlots();
+  renderVideoImport();
+}
+
+function closeVideoImport() {
+  if (videoImportState?.busy) return;
+  videoImportState = null;
+  videoImportOverlay.classList.add('hidden');
+}
+
+async function pickVideosForImport(target) {
+  if (!videoImportState || videoImportState.busy) return;
+  const paths = await window.electronAPI.pickVideoFiles();
+  if (!videoImportState || !Array.isArray(paths) || paths.length === 0) return;
+  openVideoImport(paths, target);
+}
+
+async function resolveImportedDuration(result) {
+  if (result.durationSec > 0) return result.durationSec;
+  // ffmpeg reports "Duration: N/A" for some WebM files; let the browser
+  // compute it from the seekable range, like crash recovery does.
+  const durations = [await probeMediaDuration(result.screen.path)];
+  if (result.camera) durations.push(await probeMediaDuration(result.camera.path));
+  const known = durations.filter((d) => d > 0);
+  return known.length > 0 ? Math.min(...known) : 0;
+}
+
+async function confirmVideoImport() {
+  const state = videoImportState;
+  if (!state || state.busy || !state.slots.screen) return;
+  const projectSession = getActiveProjectSession();
+  if (!projectSession.projectPath) return;
+
+  state.busy = true;
+  state.status = { text: 'Copying videos into the project…', tone: 'neutral' };
+  renderVideoImport();
+
+  const takeId = `take-${Date.now()}`;
+  try {
+    const result = await window.electronAPI.importVideoTake({
+      projectFolder: projectSession.projectPath,
+      takeId,
+      screenSourcePath: state.slots.screen,
+      cameraSourcePath: state.slots.camera
+    });
+    if (!matchesActiveProjectSession(projectSession)) return;
+
+    const duration = await resolveImportedDuration(result);
+    if (!(duration > 0)) throw new Error('Could not determine the length of the video.');
+    if (!matchesActiveProjectSession(projectSession)) return;
+
+    const routing = resolveImportAudio(state.audioChoice, {
+      hasCamera: !!result.camera,
+      screenHasAudio: result.screen.hasAudio,
+      cameraHasAudio: !!result.camera?.hasAudio
+    });
+
+    const appended = await addImportedTakeToTimeline({
+      takeId,
+      screenPath: result.screen.path,
+      cameraPath: result.camera?.path || null,
+      duration,
+      audioSource: routing.audioSource,
+      hasSystemAudio: routing.hasSystemAudio,
+      projectSession
+    });
+    if (!appended) throw new Error('The project changed before the import finished.');
+
+    state.busy = false;
+    closeVideoImport();
+    const mismatch = describeImportDurationMismatch(
+      result.screen.durationSec,
+      result.camera?.durationSec
+    );
+    setTranscribeCutStatus(
+      mismatch ? `Imported. ${mismatch}` : 'Video imported as a new take.',
+      mismatch ? 'warning' : 'success'
+    );
+  } catch (error) {
+    console.error('[Import] Video import failed:', error);
+    state.busy = false;
+    state.status = { text: ipcErrorMessage(error) || 'Import failed.', tone: 'error' };
+    if (videoImportState === state) renderVideoImport();
+  }
+}
+
+/**
+ * Same take lifecycle as a finished recording: add the take to the project,
+ * append it to the timeline as one full-length section, persist, then queue
+ * proxies so editor playback stays smooth for formats like ProRes/HEVC.
+ */
+async function addImportedTakeToTimeline({
+  takeId,
+  screenPath,
+  cameraPath,
+  duration,
+  audioSource,
+  hasSystemAudio,
+  projectSession
+}) {
+  if (!activeProject || !matchesActiveProjectSession(projectSession)) return false;
+  const sections = buildDefaultSectionsForDuration(duration).map((section) => ({
+    ...section,
+    takeId
+  }));
+
+  if (!Array.isArray(activeProject.takes)) activeProject.takes = [];
+  activeProject.takes.push({
+    id: takeId,
+    createdAt: new Date().toISOString(),
+    duration,
+    screenPath,
+    cameraPath,
+    audioPath: null,
+    audioSource,
+    hasSystemAudio,
+    proxyPath: null,
+    cameraProxyPath: null,
+    // External files share no recorder clock; both are assumed to start at
+    // the same moment.
+    screenStartOffsetMs: 0,
+    cameraStartOffsetMs: 0,
+    audioStartOffsetMs: 0,
+    systemAudioSegments: [],
+    sections,
+    transcriptSegments: [],
+    systemAudioTranscriptSegments: []
+  });
+
+  let appendResult;
+  try {
+    appendResult = appendTakeToTimeline({
+      takeId,
+      screenPath,
+      cameraPath,
+      recordedDuration: duration,
+      trimSections: sections,
+      projectSession
+    });
+  } catch (error) {
+    activeProject.takes = activeProject.takes.filter((take) => take.id !== takeId);
+    throw error;
+  }
+  if (!appendResult || !matchesActiveProjectSession(projectSession)) {
+    if (activeProject) {
+      activeProject.takes = activeProject.takes.filter((take) => take.id !== takeId);
+    }
+    return false;
+  }
+
+  const take = activeProject.takes.find((t) => t.id === takeId);
+  if (take) {
+    take.duration = appendResult.takeDuration;
+    take.sections = appendResult.takeSections;
+  }
+  await persistProjectNow();
+
+  proxyStatus.set(takeId, { status: 'pending', percent: 0 });
+  renderSectionMarkers();
+  window.electronAPI
+    .generateProxy({
+      takeId,
+      screenPath,
+      projectFolder: projectSession.projectPath,
+      durationSec: duration,
+      kind: 'screen'
+    })
+    .catch((err) => console.warn('[Import] Failed to start proxy generation:', err));
+  if (cameraPath) {
+    window.electronAPI
+      .generateProxy({
+        takeId,
+        inputPath: cameraPath,
+        projectFolder: projectSession.projectPath,
+        durationSec: duration,
+        kind: 'camera'
+      })
+      .catch((err) => console.warn('[Import] Failed to start camera proxy generation:', err));
+  }
+  return true;
+}
+
+importVideoBtn.addEventListener('click', () => {
+  openVideoImport();
+});
+
+for (const slot of ['screen', 'camera']) {
+  const slotEl = videoImportSlotEls[slot];
+  slotEl.addEventListener('click', () => {
+    void pickVideosForImport(slot);
+  });
+  slotEl.addEventListener('keydown', (e) => {
+    if (e.code === 'Enter' || e.code === 'Space') {
+      e.preventDefault();
+      void pickVideosForImport(slot);
+    }
+  });
+  slotEl.addEventListener('dragover', (e) => {
+    if (!videoImportState || videoImportState.busy) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    slotEl.classList.add('border-blue-500');
+  });
+  slotEl.addEventListener('dragleave', (e) => {
+    if (!slotEl.contains(e.relatedTarget)) slotEl.classList.remove('border-blue-500');
+  });
+  slotEl.addEventListener('drop', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    slotEl.classList.remove('border-blue-500');
+    videoDropHint.classList.add('hidden');
+    if (!videoImportState || videoImportState.busy) return;
+    openVideoImport(getDroppedFilePaths(e.dataTransfer), slot);
+  });
+  videoImportClearEls[slot].addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!videoImportState || videoImportState.busy) return;
+    videoImportState.slots = { ...videoImportState.slots, [slot]: null };
+    videoImportState.status = null;
+    renderVideoImport();
+  });
+}
+
+videoImportSwapBtn.addEventListener('click', () => {
+  if (!videoImportState || videoImportState.busy) return;
+  const { screen, camera } = videoImportState.slots;
+  videoImportState.slots = { screen: camera, camera: screen };
+  videoImportState.status = null;
+  renderVideoImport();
+});
+
+videoImportAudioSelect.addEventListener('change', () => {
+  if (!videoImportState) return;
+  videoImportState.audioChoice = videoImportAudioSelect.value;
+  videoImportState.audioChosenByUser = true;
+});
+
+videoImportCancelBtn.addEventListener('click', () => closeVideoImport());
+videoImportConfirmBtn.addEventListener('click', () => {
+  void confirmVideoImport();
+});
+videoImportOverlay.addEventListener('click', (e) => {
+  if (e.target === videoImportOverlay) closeVideoImport();
+});
+
+// Window-wide drop target. The screen track handles image drops itself and
+// ignores videos, so they bubble up here.
+let videoDragDepth = 0;
+function isFileDrag(e) {
+  return Array.from(e.dataTransfer?.types || []).includes('Files');
+}
+document.addEventListener('dragenter', (e) => {
+  if (!isFileDrag(e) || !isVideoImportAvailable()) return;
+  videoDragDepth += 1;
+  if (!isVideoImportOpen() && isVideoDrag(e)) videoDropHint.classList.remove('hidden');
+});
+document.addEventListener('dragleave', (e) => {
+  if (!isFileDrag(e)) return;
+  videoDragDepth = Math.max(0, videoDragDepth - 1);
+  if (videoDragDepth === 0) videoDropHint.classList.add('hidden');
+});
+document.addEventListener('dragover', (e) => {
+  if (!isFileDrag(e) || e.defaultPrevented || !isVideoImportAvailable()) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+document.addEventListener('drop', (e) => {
+  videoDragDepth = 0;
+  videoDropHint.classList.add('hidden');
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  if (!isVideoImportAvailable()) return;
+  const paths = getDroppedFilePaths(e.dataTransfer);
+  if (!paths.some(isVideoFileName)) return;
+  openVideoImport(paths);
 });
 
 // ===== Editor button handlers =====
@@ -6568,9 +7065,9 @@ async function transcribeAndCutTake() {
     return;
   }
   const takeId = take.id;
-  const source = resolveTranscriptionSource(take);
-  if (!source) {
-    setTranscribeCutStatus('This take has no microphone audio to transcribe', 'warning');
+  const sources = resolveTranscriptionSources(take);
+  if (sources.length === 0) {
+    setTranscribeCutStatus('This take has no audio to transcribe', 'warning');
     return;
   }
 
@@ -6590,41 +7087,77 @@ async function transcribeAndCutTake() {
   try {
     const takeDuration = Math.max(0, Number(take.duration) || 0);
     const timeoutMs = getTranscriptionTimeoutMs(takeDuration);
-    const result = await Promise.race([
-      window.electronAPI.transcribeRecording({ sourcePath: source.sourcePath }),
-      new Promise((_, reject) => {
-        setTimeout(
-          () => reject(new Error(`transcription timed out after ${Math.round(timeoutMs / 1000)}s`)),
-          timeoutMs
-        );
-      })
-    ]);
+    // Every audio layer is transcribed in parallel, so speech on any of them
+    // (the voice, or screen sound such as a demo video) keeps its region.
+    const settled = await Promise.allSettled(
+      sources.map((source) =>
+        Promise.race([
+          window.electronAPI.transcribeRecording({ sourcePath: source.sourcePath }),
+          new Promise((_, reject) => {
+            setTimeout(
+              () =>
+                reject(new Error(`transcription timed out after ${Math.round(timeoutMs / 1000)}s`)),
+              timeoutMs
+            );
+          })
+        ])
+      )
+    );
     if (!matchesActiveProjectSession(projectSession) || !editorState) return;
 
+    const transcribed = sources.map((source, i) => ({ source, outcome: settled[i] }));
+    const voice = transcribed.find(({ source }) => source.role === 'voice');
+    const system = transcribed.find(({ source }) => source.role === 'system');
+    // The voice drives the cut and bad-take detection, so its failure fails
+    // the whole action; a failed system-audio layer only loses its words.
+    const required = voice || system;
+    if (required.outcome.status === 'rejected') throw required.outcome.reason;
+    let systemFailedNote = '';
+    if (voice && system?.outcome.status === 'rejected') {
+      console.warn(
+        'System audio transcription failed; cutting on the voice only:',
+        system.outcome.reason
+      );
+      systemFailedNote = ' (screen audio could not be transcribed)';
+    }
+
     // Store word-level spoken tokens on the take (recording-time coords):
-    // Remove Bad Takes and Restore run from these later without
+    // Remove Bad Takes and Restore run from the voice words later without
     // re-transcribing, and word granularity lets restart detection split
-    // inside an utterance at the exact word boundary.
-    const spokenWords = extractSpokenWordTokens(result?.words || [])
-      .filter((word) => Number.isFinite(word.start) && Number.isFinite(word.end))
-      .map((word) => ({
-        start: word.start + source.offsetSec,
-        end: word.end + source.offsetSec,
-        text: normalizeTranscriptText(word.text)
-      }))
-      .filter((word) => word.text);
+    // inside an utterance at the exact word boundary. Screen-audio words are
+    // kept separately for protection and the transcript panel's labels.
+    const wordsFor = (entry) =>
+      entry?.outcome.status === 'fulfilled'
+        ? toTakeLocalWords(entry.outcome.value?.words || [], entry.source.offsetSec)
+        : [];
+    const spokenWords = wordsFor(voice);
+    const systemWords = wordsFor(system);
     take.transcriptSegments = spokenWords;
-    if (spokenWords.length === 0) {
+    // A failed screen-audio pass keeps the words from an earlier run: the
+    // media never changes, so they still describe the same file.
+    if (system?.outcome.status === 'fulfilled') take.systemAudioTranscriptSegments = systemWords;
+    if (spokenWords.length === 0 && systemWords.length === 0) {
       scheduleProjectSave();
-      setTranscribeCutStatus('No speech detected — nothing to cut', 'warning');
+      setTranscribeCutStatus(`No speech detected — nothing to cut${systemFailedNote}`, 'warning');
       return;
     }
 
     // Group words into speech segments at the normal silence gap for the
     // silence cut. No bad-take detection here — that is a separate button.
-    const speechSegments = buildSegmentsFromWords(result?.words || [], {
-      offsetSec: source.offsetSec
-    });
+    // Screen-audio speech segments carry no text so section transcripts stay
+    // the voice's; the panel shows each layer's words separately.
+    const speechSegments = [
+      ...(voice?.outcome.status === 'fulfilled'
+        ? buildSegmentsFromWords(voice.outcome.value?.words || [], {
+            offsetSec: voice.source.offsetSec
+          })
+        : []),
+      ...(system?.outcome.status === 'fulfilled'
+        ? buildSegmentsFromWords(system.outcome.value?.words || [], {
+            offsetSec: system.source.offsetSec
+          }).map((segment) => ({ ...segment, text: '' }))
+        : [])
+    ];
     // Merge system-audio "keep" regions captured while this take recorded so
     // audible screen sound is never trimmed just because the mic was quiet.
     // Prefer the ranges persisted on the take (they survive app restarts);
@@ -6693,8 +7226,8 @@ async function transcribeAndCutTake() {
     refreshTimelineAfterSectionsChange(cutSections[0].id);
     scheduleProjectSave();
     setTranscribeCutStatus(
-      `Cut into ${cutSections.length} section${cutSections.length !== 1 ? 's' : ''}`,
-      'success'
+      `Cut into ${cutSections.length} section${cutSections.length !== 1 ? 's' : ''}${systemFailedNote}`,
+      systemFailedNote ? 'warning' : 'success'
     );
   } catch (err) {
     console.error('Transcribe & Cut failed:', err);
@@ -6824,6 +7357,11 @@ async function removeBadTakesFromTimeline() {
           offsetSec: Math.max(0, Number(take.screenStartOffsetMs) || 0) / 1000
         });
       }
+    }
+    // Speech heard in the screen audio is protected like activity, so a
+    // removal never trims a demo video's words.
+    if (Array.isArray(take.systemAudioTranscriptSegments)) {
+      systemAudioKeeps = [...systemAudioKeeps, ...take.systemAudioTranscriptSegments];
     }
     const protectionComplete =
       !take.hasSystemAudio || systemAudioKeeps.length > 0;
@@ -7037,6 +7575,10 @@ if (editorRestoreAllBtn) {
 // ===== Keyboard shortcuts =====
 
 document.addEventListener('keydown', (e) => {
+  if (isVideoImportOpen()) {
+    if (e.code === 'Escape') closeVideoImport();
+    return;
+  }
   if (!editorState || editorState.rendering || activeWorkspaceView !== 'timeline') return;
   // Don't capture if focus is in an input
   if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
@@ -7084,16 +7626,8 @@ document.addEventListener('keydown', (e) => {
 // Settings
 // Settings panel is always visible in the left sidebar
 
-openFolderBtn.addEventListener('click', () => {
-  if (activeProjectPath) window.electronAPI.openFolder(activeProjectPath);
-});
-
 activeProjectPathEl.addEventListener('click', () => {
   if (activeProjectPath) window.electronAPI.openFolder(activeProjectPath);
-});
-
-pickFolderBtn.addEventListener('click', () => {
-  setWorkspaceView('home');
 });
 
 contentProtectionToggle.addEventListener('change', async () => {
@@ -7118,19 +7652,24 @@ exportVideoPresetSelect.addEventListener('change', () => {
   scheduleProjectSave();
 });
 
-// Source change handlers
-screenFitSelect.addEventListener('change', () => {
+// Fill/Fit is an editing-stage decision (recording always captures the raw
+// screen); picking a plain mode hands control back to the select, so any free
+// screen placement is cleared to make the mode visibly apply.
+editorScreenFitSelect.addEventListener('change', () => {
+  const mode = editorScreenFitSelect.value === 'fit' ? 'fit' : 'fill';
   if (editorState) {
-    editorState.screenFitMode = screenFitSelect.value;
-    // Picking a plain Fill/Fit mode hands control back to the select; any
-    // free screen placement is cleared so the mode visibly applies.
+    editorState.screenFitMode = mode;
     editorState.screenTransform = null;
+    requestEditorDraw();
   }
-  if (activeProject?.settings) activeProject.settings.screenTransform = null;
-  updatePreview();
+  if (activeProject?.settings) {
+    activeProject.settings.screenFitMode = mode;
+    activeProject.settings.screenTransform = null;
+  }
   scheduleProjectSave();
 });
 
+// Source change handlers
 screenSelect.addEventListener('change', async () => {
   clearPreviewStreamErrorNotice();
   try {
@@ -7140,25 +7679,6 @@ screenSelect.addEventListener('change', async () => {
   }
   updatePreview();
 });
-
-if (systemAudioCheckbox) {
-  systemAudioCheckbox.addEventListener('change', async () => {
-    // Persist the preference on the active project so it stays sticky, then
-    // rebuild the screen stream so the change takes effect for the next
-    // recording without requiring a picker re-selection.
-    if (activeProject?.settings) {
-      activeProject.settings.systemAudioEnabled = !!systemAudioCheckbox.checked;
-      scheduleProjectSave();
-    }
-    clearPreviewStreamErrorNotice();
-    try {
-      await updateScreenStream();
-    } catch (e) {
-      reportPreviewStreamError('screen', e);
-    }
-    updatePreview();
-  });
-}
 
 cameraSelect.addEventListener('change', async () => {
   clearPreviewStreamErrorNotice();

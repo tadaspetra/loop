@@ -446,6 +446,42 @@ describe('shared/domain/project', () => {
     expect(reloaded.takes[0].systemAudioSegments).toEqual([{ start: 1.25, end: 3.5, text: '' }]);
   });
 
+  test('normalizeProjectData round-trips take systemAudioTranscriptSegments and defaults legacy takes to empty', () => {
+    const project = normalizeProjectData(
+      {
+        takes: [
+          {
+            id: 'take-1',
+            screenPath: 'screen.webm',
+            cameraPath: 'camera.webm',
+            audioSource: 'camera',
+            duration: 10,
+            hasSystemAudio: true,
+            sections: [],
+            systemAudioTranscriptSegments: [
+              { start: 4, end: 4.4, text: 'demo' },
+              { start: 2, end: 2.3, text: '  video   says ' },
+              { start: 6, end: 5, text: 'invalid drops' }
+            ]
+          },
+          { id: 'take-2', screenPath: 'screen2.webm', cameraPath: null, duration: 5, sections: [] }
+        ]
+      },
+      '/tmp/my-project'
+    );
+
+    expect(project.takes[0].systemAudioTranscriptSegments).toEqual([
+      { start: 2, end: 2.3, text: 'video says' },
+      { start: 4, end: 4.4, text: 'demo' }
+    ]);
+    expect(project.takes[1].systemAudioTranscriptSegments).toEqual([]);
+
+    const reloaded = normalizeProjectData(JSON.parse(JSON.stringify(project)), '/tmp/my-project');
+    expect(reloaded.takes[0].systemAudioTranscriptSegments).toEqual(
+      project.takes[0].systemAudioTranscriptSegments
+    );
+  });
+
   test('normalizeProjectData converts section imagePath to absolute path', () => {
     const project = normalizeProjectData(
       {

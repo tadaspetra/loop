@@ -10,7 +10,6 @@ import {
   computeCameraFullScalePercent,
   computeCameraPipScalePercent,
   computeScreenCoverScalePercent,
-  computeSquareCropPercents,
   expandKeyframesWithTransitionHolds,
   TRANSITION_DURATION,
   type PremiereXmlInput
@@ -509,29 +508,6 @@ describe('main/services/premiere-xml-service', () => {
     expect(computeCameraPipScalePercent(422, 720, 1280)).toBeCloseTo(58.611, 2);
   });
 
-  test('computeSquareCropPercents returns symmetric trims producing a square center', () => {
-    // 1920x1080 → trim horizontal only; total trim = (1920-1080)/1920 = ~43.75% → 21.875 each side
-    expect(computeSquareCropPercents(1920, 1080)).toEqual({
-      left: 21.875,
-      right: 21.875,
-      top: 0,
-      bottom: 0
-    });
-    // Already square → no crop
-    expect(computeSquareCropPercents(1080, 1080)).toEqual({
-      left: 0,
-      right: 0,
-      top: 0,
-      bottom: 0
-    });
-    // Portrait 720x1280 → trim vertical
-    const portrait = computeSquareCropPercents(720, 1280);
-    expect(portrait.left).toBe(0);
-    expect(portrait.right).toBe(0);
-    expect(portrait.top).toBeCloseTo((1280 - 720) / 1280 / 2 * 100, 4);
-    expect(portrait.bottom).toBeCloseTo((1280 - 720) / 1280 / 2 * 100, 4);
-  });
-
   test('expandKeyframesWithTransitionHolds injects 0.3s hold keyframes before each transition', () => {
     const kfs = [
       {
@@ -732,25 +708,14 @@ describe('main/services/premiere-xml-service', () => {
     // camera shorter side = 1080 → 844/1080 * 100 ≈ 78.148%
     expect(firstScale).toBeCloseTo(78.148, 2);
 
-    // Crop effect present with square-center crop for the 1920x1080 camera.
+    // No Crop filter: the square crop is applied by the user in Premiere via a
+    // Rounded Crop preset (xmeml cannot carry that third-party effect), so the
+    // camera clip must import uncropped with only Motion and Opacity.
     const allEffects = Array.from(cameraClip.getElementsByTagName('effect'));
     const cropEffect = allEffects.find(
       (e) => e.getElementsByTagName('effectid')[0]?.textContent === 'crop'
     );
-    expect(cropEffect).toBeDefined();
-
-    // Crop must be classified as a filter/Matte so Premiere actually applies it.
-    // Declaring it as a motion fixed-effect makes Premiere silently ignore the
-    // effect and the PiP ends up un-cropped and mis-positioned.
-    expect(cropEffect!.getElementsByTagName('effecttype')[0]?.textContent).toBe('filter');
-    expect(cropEffect!.getElementsByTagName('effectcategory')[0]?.textContent).toBe('Matte');
-
-    const cropParams = Array.from(cropEffect!.getElementsByTagName('parameter'));
-    const leftParam = cropParams.find(
-      (p) => p.getElementsByTagName('parameterid')[0]?.textContent === 'left'
-    );
-    const leftValue = Number(leftParam!.getElementsByTagName('value')[0].textContent);
-    expect(leftValue).toBeCloseTo(21.875, 3);
+    expect(cropEffect).toBeUndefined();
   });
 
   test('buildPremiereXml keeps a 4K camera PiP on-screen in a 1080p sequence', () => {
@@ -813,7 +778,7 @@ describe('main/services/premiere-xml-service', () => {
     expect(540 + vert * 2160).toBeCloseTo(849, 1);
   });
 
-  test('buildPremiereXml keyframes Crop to zero when camera switches to fullscreen', () => {
+  test('buildPremiereXml emits no Crop even when camera switches to fullscreen', () => {
     const input = baseInput({
       sections: [{ takeId: 'take-1', timelineStart: 0, timelineEnd: 6, sourceStart: 0, sourceEnd: 6 }],
       keyframes: [
@@ -847,17 +812,21 @@ describe('main/services/premiere-xml-service', () => {
     const videoTracks = getAllByTag(doc, 'video')[0].getElementsByTagName('track');
     const cameraClip = videoTracks[1].getElementsByTagName('clipitem')[0];
     const effects = Array.from(cameraClip.getElementsByTagName('effect'));
-    const cropEffect = effects.find(
-      (e) => e.getElementsByTagName('effectid')[0]?.textContent === 'crop'
+    const effectIds = effects.map((e) => e.getElementsByTagName('effectid')[0]?.textContent);
+    expect(effectIds).not.toContain('crop');
+
+    // The PiP↔fullscreen transition still rides on the Basic Motion scale
+    // keyframes, so removing Crop must not remove that geometry change.
+    const basicMotion = effects.find(
+      (e) => e.getElementsByTagName('effectid')[0]?.textContent === 'basic'
     );
-    const leftParam = Array.from(cropEffect!.getElementsByTagName('parameter')).find(
-      (p) => p.getElementsByTagName('parameterid')[0]?.textContent === 'left'
+    const scaleParam = Array.from(basicMotion!.getElementsByTagName('parameter')).find(
+      (p) => p.getElementsByTagName('parameterid')[0]?.textContent === 'scale'
     );
-    const leftKfs = Array.from(leftParam!.getElementsByTagName('keyframe'));
-    const leftValues = leftKfs.map((kf) => Number(kf.getElementsByTagName('value')[0]?.textContent));
-    // Must contain both the square-crop percent (PiP) and 0 (fullscreen).
-    expect(leftValues.some((v) => Math.abs(v - 21.875) < 0.001)).toBe(true);
-    expect(leftValues.some((v) => Math.abs(v) < 0.001)).toBe(true);
+    const scaleValues = Array.from(scaleParam!.getElementsByTagName('keyframe')).map((kf) =>
+      Number(kf.getElementsByTagName('value')[0]?.textContent)
+    );
+    expect(new Set(scaleValues.map((v) => v.toFixed(3))).size).toBeGreaterThan(1);
   });
 
   function getSequenceAudioTrack(doc: Document): Element {
@@ -1428,9 +1397,10 @@ describe('main/services/premiere-xml-service', () => {
     ).toBe(true);
   });
 
-  test('buildPremiereXml emits a static (non-keyframed) Crop when the PiP never goes fullscreen', () => {
-    // A single steady PiP section should produce a Crop filter the editor can
-    // simply delete to recover the full camera frame — no per-frame keyframes.
+  test('buildPremiereXml camera clip carries only Basic Motion and Opacity filters', () => {
+    // The square crop (and corner rounding) is applied by the user in Premiere
+    // via a Rounded Crop preset; the export must not emit a stock Crop the
+    // user would have to delete on every clip.
     const input = baseInput({
       sections: [{ takeId: 'take-1', timelineStart: 0, timelineEnd: 4, sourceStart: 0, sourceEnd: 4 }],
       keyframes: [
@@ -1451,17 +1421,12 @@ describe('main/services/premiere-xml-service', () => {
     const doc = parseXml(buildPremiereXml(input));
     const videoTracks = getAllByTag(doc, 'video')[0].getElementsByTagName('track');
     const cameraClip = videoTracks[1].getElementsByTagName('clipitem')[0];
-    const cropEffect = Array.from(cameraClip.getElementsByTagName('effect')).find(
-      (e) => e.getElementsByTagName('effectid')[0]?.textContent === 'crop'
+    const effectIds = Array.from(cameraClip.getElementsByTagName('effect')).map(
+      (e) => e.getElementsByTagName('effectid')[0]?.textContent
     );
-    expect(cropEffect).toBeDefined();
-    const leftParam = Array.from(cropEffect!.getElementsByTagName('parameter')).find(
-      (p) => p.getElementsByTagName('parameterid')[0]?.textContent === 'left'
-    );
-    expect(leftParam).toBeDefined();
-    // Static value present, but no keyframe children (cleanly removable).
-    expect(Number(leftParam!.getElementsByTagName('value')[0].textContent)).toBeCloseTo(21.875, 3);
-    expect(leftParam!.getElementsByTagName('keyframe')).toHaveLength(0);
+    expect(effectIds).toContain('basic');
+    expect(effectIds).toContain('opacity');
+    expect(effectIds).not.toContain('crop');
   });
 
   test('buildPremiereXml emits a stereo 48kHz audio master so added footage is not over-driven', () => {

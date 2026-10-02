@@ -18,6 +18,21 @@ export function statusToneTextClass(tone: unknown): string {
   return STATUS_TONE_TEXT_CLASSES[tone as StatusTone] || STATUS_TONE_TEXT_CLASSES.neutral;
 }
 
+/**
+ * User-facing text for an error thrown across `ipcRenderer.invoke`. Electron
+ * prefixes main-process errors with "Error invoking remote method '<channel>':
+ * Error:", which is noise in a status line.
+ */
+export function ipcErrorMessage(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : String(error ?? '');
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '').trim();
+}
+
 export function hasStatusText(text: unknown): boolean {
   return typeof text === 'string' && text.trim().length > 0;
 }

@@ -85,6 +85,38 @@ export interface TranscribeRecordingResult {
   languageCode?: string;
 }
 
+export interface ImportVideoTakeOpts {
+  projectFolder: string;
+  takeId: string;
+  screenSourcePath: string;
+  cameraSourcePath?: string | null;
+}
+
+export interface VideoProbeResult {
+  durationSec: number | null;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  width: number | null;
+  height: number | null;
+}
+
+export interface ImportedVideoFile {
+  path: string;
+  durationSec: number | null;
+  hasAudio: boolean;
+  width: number | null;
+  height: number | null;
+}
+
+export interface ImportVideoTakeResult {
+  takeId: string;
+  screen: ImportedVideoFile;
+  camera: ImportedVideoFile | null;
+  // Length usable by the take: the shorter of the two files when both are
+  // known, so neither stream is asked for frames past its end.
+  durationSec: number | null;
+}
+
 export interface OrphanRecordingCandidate {
   takeId: string;
   createdAt: string;
@@ -172,6 +204,15 @@ export interface ElectronApi {
   onExportPremiereProgress: (listener: (payload: RenderProgressUpdate) => void) => () => void;
   importFile: (sourcePath: string, projectFolder: string) => Promise<string>;
   pickImageFile: () => Promise<string | null>;
+  /** Native picker for up to two videos (screen and/or camera). */
+  pickVideoFiles: () => Promise<string[]>;
+  /** Read-only probe of a chosen video (duration, audio presence). */
+  probeVideo: (sourcePath: string) => Promise<VideoProbeResult>;
+  /**
+   * Copy external screen/camera videos into the project folder (sources are
+   * never modified) and probe them for duration and audio.
+   */
+  importVideoTake: (opts: ImportVideoTakeOpts) => Promise<ImportVideoTakeResult>;
   transcribeRecording: (opts: {
     sourcePath: string;
     languageCode?: string;

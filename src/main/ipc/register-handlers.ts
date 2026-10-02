@@ -24,6 +24,11 @@ import { RetakeLlmUnavailableError } from '../services/retake-llm-service';
 import type { detectRetakesWithLlm } from '../services/retake-llm-service';
 import type * as proxyServiceModule from '../services/proxy-service';
 import type * as recordingServiceModule from '../services/recording-service';
+import {
+  IMPORTABLE_VIDEO_EXTENSIONS,
+  type importVideoTake as importVideoTakeImpl,
+  type probeVideoSource as probeVideoSourceImpl
+} from '../services/media-import-service';
 
 type ProjectService = ReturnType<typeof createProjectService>;
 
@@ -39,6 +44,10 @@ type DetectRetakesWithLlm = (
 ) => ReturnType<typeof detectRetakesWithLlm>;
 type ProxyService = typeof proxyServiceModule;
 type RecordingService = typeof recordingServiceModule;
+type ProbeVideoSource = (sourcePath: string) => ReturnType<typeof probeVideoSourceImpl>;
+type ImportVideoTake = (
+  opts: Parameters<typeof importVideoTakeImpl>[0]
+) => ReturnType<typeof importVideoTakeImpl>;
 
 interface PickFolderOptions {
   title?: string;
@@ -64,6 +73,8 @@ export function registerIpcHandlers({
   detectRetakesWithLlm,
   proxyService,
   recordingService,
+  importVideoTake,
+  probeVideoSource,
   setPendingDisplayMediaSource
 }: {
   ipcMain: IpcMain;
@@ -83,6 +94,8 @@ export function registerIpcHandlers({
   detectRetakesWithLlm: DetectRetakesWithLlm;
   proxyService: ProxyService;
   recordingService: RecordingService;
+  importVideoTake: ImportVideoTake;
+  probeVideoSource: ProbeVideoSource;
   setPendingDisplayMediaSource: (sourceId: string | null) => void;
 }): void {
   async function showOpenDialog(opts: OpenDialogOptions) {
@@ -138,7 +151,7 @@ export function registerIpcHandlers({
     // renderer's getDisplayMedia() when system audio is enabled.
     const sourceId =
       payload && typeof (payload as { sourceId?: unknown }).sourceId === 'string'
-        ? ((payload as { sourceId: string }).sourceId)
+        ? (payload as { sourceId: string }).sourceId
         : null;
     setPendingDisplayMediaSource(sourceId);
     return true;
@@ -340,6 +353,52 @@ export function registerIpcHandlers({
     });
     if (canceled || !filePaths.length) return null;
     return filePaths[0];
+  });
+
+  ipcMain.handle('media:pick-video-files', async () => {
+    const { canceled, filePaths } = await showOpenDialog({
+      title: 'Select Screen and Camera Videos',
+      filters: [
+        {
+          name: 'Videos',
+          extensions: IMPORTABLE_VIDEO_EXTENSIONS.map((ext) => ext.slice(1))
+        }
+      ],
+      properties: ['openFile', 'multiSelections']
+    });
+    if (canceled || !Array.isArray(filePaths)) return [];
+    // A take holds at most one screen and one camera video.
+    return filePaths.slice(0, 2);
+  });
+
+  ipcMain.handle('media:probe-video', async (_event, sourcePath: unknown) => {
+    if (typeof sourcePath !== 'string') {
+      throw new Error('media:probe-video requires a sourcePath string');
+    }
+    return probeVideoSource(sourcePath);
+  });
+
+  ipcMain.handle('media:import-video-take', async (_event, opts: unknown) => {
+    const payload = (opts && typeof opts === 'object' ? opts : {}) as Record<string, unknown>;
+    const { projectFolder, takeId, screenSourcePath, cameraSourcePath } = payload;
+    if (
+      typeof projectFolder !== 'string' ||
+      typeof takeId !== 'string' ||
+      typeof screenSourcePath !== 'string'
+    ) {
+      throw new Error(
+        'media:import-video-take requires projectFolder, takeId and screenSourcePath strings'
+      );
+    }
+    if (cameraSourcePath != null && typeof cameraSourcePath !== 'string') {
+      throw new Error('media:import-video-take cameraSourcePath must be a string or null');
+    }
+    return importVideoTake({
+      projectFolder,
+      takeId,
+      screenSourcePath,
+      cameraSourcePath: cameraSourcePath ?? null
+    });
   });
 
   ipcMain.handle('transcription:transcribe', async (_event, opts: unknown) => {

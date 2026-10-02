@@ -18,8 +18,6 @@ export const RECORDER_TIMESLICE_MS = 1000;
 // forever, but the value now reflects "real worst case for a rename on a
 // flaky disk" rather than "time to upload the whole blob via IPC".
 export const RECORDER_FINALIZE_TIMEOUT_MS = 60_000;
-export const PREVIEW_FPS_IDLE = 30;
-export const PREVIEW_FPS_RECORDING = 12;
 
 type MediaRecorderCtorLike = {
   isTypeSupported?: (mimeType: string) => boolean;
@@ -158,6 +156,54 @@ export function buildCameraVideoConstraints(
   };
 }
 
+// Screen capture is capped at 4096x2304 (9,437,184 pixels): when hardware
+// H.264 encode is unavailable Chromium falls back to bundled OpenH264, whose
+// encoder hard-rejects larger frames — a 5K Retina display (5120x2880) would
+// otherwise fail MediaRecorder outright and record nothing. Chromium
+// downscales the full frame preserving aspect ratio (never crops), and both
+// maxes together bound the area at exactly the encoder limit. Export output
+// is capped at 2560x1440, so the downscale costs no delivered quality.
+export const SCREEN_CAPTURE_MAX_WIDTH = 4096;
+export const SCREEN_CAPTURE_MAX_HEIGHT = 2304;
+
+export function buildDisplayMediaVideoConstraints(): MediaTrackConstraints {
+  return {
+    frameRate: { ideal: 30, max: 30 },
+    width: { max: SCREEN_CAPTURE_MAX_WIDTH },
+    height: { max: SCREEN_CAPTURE_MAX_HEIGHT }
+  };
+}
+
+// Legacy chromeMediaSource constraint shape for the video-only fallback when
+// loopback getDisplayMedia fails; it must carry the same capture cap.
+export function buildDesktopCaptureFallbackConstraints(sourceId: string): {
+  audio: false;
+  video: {
+    mandatory: {
+      chromeMediaSource: 'desktop';
+      chromeMediaSourceId: string;
+      minFrameRate: number;
+      maxFrameRate: number;
+      maxWidth: number;
+      maxHeight: number;
+    };
+  };
+} {
+  return {
+    audio: false,
+    video: {
+      mandatory: {
+        chromeMediaSource: 'desktop',
+        chromeMediaSourceId: sourceId,
+        minFrameRate: 30,
+        maxFrameRate: 30,
+        maxWidth: SCREEN_CAPTURE_MAX_WIDTH,
+        maxHeight: SCREEN_CAPTURE_MAX_HEIGHT
+      }
+    }
+  };
+}
+
 export function isOverconstrainedError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -174,14 +220,31 @@ export function getRecorderFinalizeTimeoutMs(): number {
   return RECORDER_FINALIZE_TIMEOUT_MS;
 }
 
-export function shouldRenderPreviewFrame(
-  now: number,
-  lastFrameAt: number,
-  isRecording: boolean
-): boolean {
-  const targetFps = isRecording ? PREVIEW_FPS_RECORDING : PREVIEW_FPS_IDLE;
-  const minFrameIntervalMs = 1000 / targetFps;
-  return !lastFrameAt || now - lastFrameAt >= minFrameIntervalMs;
+export interface SystemAudioOption {
+  available: boolean;
+  label: string;
+}
+
+// System audio is always recorded when the platform can provide it. Chromium
+// only exposes a single desktop loopback mix (no per-app/per-device choice),
+// so the source picker always resolves to exactly one option; capture devices
+// (e.g. HDMI capture cards) bypass the loopback path entirely and cannot
+// carry desktop audio.
+export function describeSystemAudioOption(
+  screenSourceId: string | null | undefined,
+  screenSourceLabel?: string | null
+): SystemAudioOption {
+  if (!screenSourceId) {
+    return { available: false, label: 'No screen selected' };
+  }
+  if (screenSourceId.startsWith('device:')) {
+    return { available: false, label: 'Unavailable for capture devices' };
+  }
+  const trimmedLabel = typeof screenSourceLabel === 'string' ? screenSourceLabel.trim() : '';
+  return {
+    available: true,
+    label: trimmedLabel ? `System audio — ${trimmedLabel}` : 'System audio'
+  };
 }
 
 export function createCameraRecordingStream(

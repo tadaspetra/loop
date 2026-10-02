@@ -61,6 +61,7 @@ function registerWithHandlers(
       getMediaAccessStatus: ReturnType<typeof vi.fn>;
     };
     getWindow?: () => unknown;
+    showOpenDialog?: ReturnType<typeof vi.fn>;
   } = {}
 ) {
   const handlers = new Map<string, (event: unknown, payload: unknown) => unknown>();
@@ -105,10 +106,31 @@ function registerWithHandlers(
     }
   );
 
+  const importVideoTake = vi.fn(async (importOpts: { takeId: string }) => ({
+    takeId: importOpts.takeId,
+    screen: {
+      path: '/p/import-screen.mp4',
+      durationSec: 10,
+      hasAudio: true,
+      width: 1920,
+      height: 1080
+    },
+    camera: null,
+    durationSec: 10
+  }));
+  const probeVideoSource = vi.fn(async () => ({
+    durationSec: 5,
+    hasVideo: true,
+    hasAudio: false,
+    width: 1280,
+    height: 720
+  }));
+  const showOpenDialog = opts.showOpenDialog || vi.fn();
+
   registerIpcHandlers({
     ipcMain,
     app: { getPath: () => '/tmp' },
-    dialog: { showOpenDialog: vi.fn() },
+    dialog: { showOpenDialog },
     desktopCapturer: { getSources: vi.fn() },
     shell: { openPath: vi.fn() },
     systemPreferences: opts.systemPreferences,
@@ -122,6 +144,8 @@ function registerWithHandlers(
     detectRetakesWithLlm,
     proxyService,
     recordingService,
+    importVideoTake,
+    probeVideoSource,
     setPendingDisplayMediaSource: vi.fn()
   } as unknown as Parameters<typeof registerIpcHandlers>[0]);
 
@@ -134,11 +158,87 @@ function registerWithHandlers(
     proxyService,
     recordingService,
     transcribeRecordingFile,
-    detectRetakesWithLlm
+    detectRetakesWithLlm,
+    importVideoTake,
+    probeVideoSource,
+    showOpenDialog
   };
 }
 
 describe('main/ipc/register-handlers', () => {
+  test('media:import-video-take forwards a validated payload to the import service', async () => {
+    const { handlers, importVideoTake } = registerWithHandlers();
+
+    const result = await handlers.get('media:import-video-take')!(
+      {},
+      {
+        projectFolder: '/p',
+        takeId: 'take-1',
+        screenSourcePath: '/footage/screen.mp4',
+        cameraSourcePath: '/footage/cam.mov',
+        extra: 'ignored'
+      }
+    );
+
+    expect(importVideoTake).toHaveBeenCalledWith({
+      projectFolder: '/p',
+      takeId: 'take-1',
+      screenSourcePath: '/footage/screen.mp4',
+      cameraSourcePath: '/footage/cam.mov'
+    });
+    expect(result).toMatchObject({ takeId: 'take-1', durationSec: 10 });
+  });
+
+  test('media:import-video-take rejects malformed payloads before touching disk', async () => {
+    const { handlers, importVideoTake } = registerWithHandlers();
+    const handler = handlers.get('media:import-video-take')!;
+
+    await expect(handler({}, null)).rejects.toThrow(/requires/);
+    await expect(
+      handler({}, { projectFolder: '/p', takeId: 'take-1', screenSourcePath: 42 })
+    ).rejects.toThrow(/requires/);
+    await expect(
+      handler(
+        {},
+        { projectFolder: '/p', takeId: 'take-1', screenSourcePath: '/a.mp4', cameraSourcePath: 5 }
+      )
+    ).rejects.toThrow(/cameraSourcePath/);
+    expect(importVideoTake).not.toHaveBeenCalled();
+  });
+
+  test('media:probe-video delegates string paths and rejects others', async () => {
+    const { handlers, probeVideoSource } = registerWithHandlers();
+    const handler = handlers.get('media:probe-video')!;
+
+    await expect(handler({}, '/footage/cam.mov')).resolves.toMatchObject({ hasAudio: false });
+    expect(probeVideoSource).toHaveBeenCalledWith('/footage/cam.mov');
+    await expect(handler({}, { path: '/x' })).rejects.toThrow(/sourcePath/);
+    expect(probeVideoSource).toHaveBeenCalledTimes(1);
+  });
+
+  test('media:pick-video-files returns chosen paths, capped at two', async () => {
+    const showOpenDialog = vi.fn().mockResolvedValue({
+      canceled: false,
+      filePaths: ['/a.mp4', '/b.mov', '/c.mkv']
+    });
+    const { handlers } = registerWithHandlers({ showOpenDialog });
+
+    const result = await handlers.get('media:pick-video-files')!({}, undefined);
+
+    expect(result).toEqual(['/a.mp4', '/b.mov']);
+    const dialogOpts = showOpenDialog.mock.calls[0][0];
+    expect(dialogOpts.properties).toContain('multiSelections');
+    expect(dialogOpts.filters[0].extensions).toEqual(
+      expect.arrayContaining(['mp4', 'mov', 'webm'])
+    );
+  });
+
+  test('media:pick-video-files returns an empty list when cancelled', async () => {
+    const showOpenDialog = vi.fn().mockResolvedValue({ canceled: true, filePaths: [] });
+    const { handlers } = registerWithHandlers({ showOpenDialog });
+    expect(await handlers.get('media:pick-video-files')!({}, undefined)).toEqual([]);
+  });
+
   test('transcription:transcribe delegates to the transcription service', async () => {
     const { handlers, transcribeRecordingFile } = registerWithHandlers();
     transcribeRecordingFile.mockResolvedValueOnce({

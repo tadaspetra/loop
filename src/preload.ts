@@ -56,6 +56,9 @@ const electronApi: ElectronApi = {
   importFile: (sourcePath, projectFolder) =>
     ipcRenderer.invoke('import-file', sourcePath, projectFolder),
   pickImageFile: () => ipcRenderer.invoke('pick-image-file'),
+  pickVideoFiles: () => ipcRenderer.invoke('media:pick-video-files'),
+  probeVideo: (sourcePath) => ipcRenderer.invoke('media:probe-video', sourcePath),
+  importVideoTake: (opts) => ipcRenderer.invoke('media:import-video-take', opts),
   transcribeRecording: (opts) => ipcRenderer.invoke('transcription:transcribe', opts),
   detectRetakesLlm: (opts) => ipcRenderer.invoke('retake:detect-llm', opts),
   generateProxy: (opts) => ipcRenderer.invoke('proxy:generate', opts),

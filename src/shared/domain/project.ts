@@ -66,10 +66,6 @@ export interface ProjectSettings {
   exportAudioPreset: ExportAudioPreset;
   exportVideoPreset: ExportVideoPreset;
   pipSize: number;
-  // Whether the user has asked to capture system/desktop audio alongside
-  // screen video. Sticky per project so toggling during editing does not
-  // silently disable system audio on the next recording.
-  systemAudioEnabled: boolean;
 }
 
 export type AudioSource = 'screen' | 'camera' | 'external';
@@ -123,6 +119,11 @@ export interface Take {
   // bad takes themselves are never persisted — they are derived from these
   // utterances and the current timeline sections.
   transcriptSegments: TakeSpeechSegment[];
+  // Words Transcribe & Cut heard in the screen file's system audio (screen
+  // demos, videos played while recording). Kept apart from the voice words so
+  // bad-take detection never treats screen speech as a flubbed take; used to
+  // keep that speech in cuts and to label it in the transcript panel.
+  systemAudioTranscriptSegments: TakeSpeechSegment[];
 }
 
 export interface Timeline {
@@ -377,8 +378,7 @@ export function createDefaultProject(name: unknown = 'Untitled Project'): Projec
       hideFromRecording: true,
       exportAudioPreset: EXPORT_AUDIO_PRESET_COMPRESSED,
       exportVideoPreset: EXPORT_VIDEO_PRESET_QUALITY,
-      pipSize: DEFAULT_PIP_SIZE,
-      systemAudioEnabled: false
+      pipSize: DEFAULT_PIP_SIZE
     },
     takes: [],
     timeline: {
@@ -421,8 +421,7 @@ export function normalizeProjectData(rawProject: unknown, projectFolder?: string
       hideFromRecording: rawSettings.hideFromRecording !== false,
       exportAudioPreset: normalizeExportAudioPreset(rawSettings.exportAudioPreset),
       exportVideoPreset: normalizeExportVideoPreset(rawSettings.exportVideoPreset),
-      pipSize: normalizePipSize(rawSettings.pipSize),
-      systemAudioEnabled: rawSettings.systemAudioEnabled === true
+      pipSize: normalizePipSize(rawSettings.pipSize)
     },
     takes: rawTakes.map((rawTake, index) => {
       const take = isRecord(rawTake) ? (rawTake as PartialTakeInput) : ({} as PartialTakeInput);
@@ -474,7 +473,10 @@ export function normalizeProjectData(rawProject: unknown, projectFolder?: string
         audioStartOffsetMs: normalizeRecorderStartOffsetMs(rawTakeRecord.audioStartOffsetMs),
         systemAudioSegments: normalizeTakeSpeechSegments(rawTakeRecord.systemAudioSegments),
         sections: normalizeSections(take.sections),
-        transcriptSegments: normalizeTakeSpeechSegments(rawTakeRecord.transcriptSegments)
+        transcriptSegments: normalizeTakeSpeechSegments(rawTakeRecord.transcriptSegments),
+        systemAudioTranscriptSegments: normalizeTakeSpeechSegments(
+          rawTakeRecord.systemAudioTranscriptSegments
+        )
       };
     }),
     timeline: {
