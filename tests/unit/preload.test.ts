@@ -128,6 +128,31 @@ describe('preload', () => {
     expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('retake:detect-llm', opts);
   });
 
+  test('planAiEdit invokes the matching IPC channel', () => {
+    const opts = {
+      duration: 2,
+      voice: null,
+      screen: null,
+      voiceWords: [{ text: 'hi', start: 0, end: 0.3 }],
+      systemWords: [],
+      protectedRanges: [],
+      retakeRanges: []
+    };
+    electronAPI.planAiEdit(opts);
+    expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('ai-edit:plan', opts);
+  });
+
+  test('onAiEditProgress forwards stages and unsubscribes', () => {
+    const listener = vi.fn();
+    const unsubscribe = electronAPI.onAiEditProgress(listener);
+    expect(mockIpcRenderer.on).toHaveBeenCalledWith('ai-edit:progress', expect.any(Function));
+    const handler = mockIpcRenderer.on.mock.calls.find((call) => call[0] === 'ai-edit:progress')![1];
+    handler({}, { stage: 'planning' });
+    expect(listener).toHaveBeenCalledWith('planning');
+    unsubscribe();
+    expect(mockIpcRenderer.removeListener).toHaveBeenCalledWith('ai-edit:progress', handler);
+  });
+
   test('recording lifecycle methods invoke the matching IPC channels', () => {
     electronAPI.recordingBegin({ takeId: 't', suffix: 'screen', folder: '/tmp' });
     expect(mockIpcRenderer.invoke).toHaveBeenCalledWith('recording:begin', {

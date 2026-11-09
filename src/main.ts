@@ -25,6 +25,7 @@ import { computeSections } from './main/services/sections-service';
 import { generatePreview } from './main/services/preview-render-service';
 import { transcribeRecordingFile } from './main/services/transcription-service';
 import { detectRetakesWithLlm } from './main/services/retake-llm-service';
+import { planAiEdit } from './main/services/ai-edit-service';
 import * as proxyService from './main/services/proxy-service';
 import * as recordingService from './main/services/recording-service';
 import { importVideoTake, probeVideoSource } from './main/services/media-import-service';
@@ -53,6 +54,7 @@ registerIpcHandlers({
   generatePreview,
   transcribeRecordingFile,
   detectRetakesWithLlm,
+  planAiEdit: (opts, deps) => planAiEdit(opts, deps),
   proxyService,
   recordingService,
   importVideoTake: (opts) => importVideoTake(opts),

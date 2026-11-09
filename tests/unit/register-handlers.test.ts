@@ -95,6 +95,19 @@ function registerWithHandlers(
       model: 'test-model'
     })
   );
+  const planAiEdit = vi.fn(
+    async (_opts: unknown, deps: { onProgress?: (stage: string) => void; signal?: AbortSignal }) => {
+      deps.onProgress?.('analyzing');
+      return {
+        keepRanges: [{ start: 0, end: 1 }],
+        removals: [],
+        stats: { originalSec: 2, editedSec: 1, fillerCount: 0, contentCutCount: 0, pauseTrimmedSec: 1 },
+        summary: null,
+        model: null,
+        notes: []
+      };
+    }
+  );
   const exportPremiereProject = vi.fn(
     async (_opts: unknown, deps: { onProgress?: (u: unknown) => void; signal?: AbortSignal }) => {
       deps.onProgress?.({ phase: 'transcoding', percent: 0.5 });
@@ -142,6 +155,7 @@ function registerWithHandlers(
     computeSections: vi.fn(),
     transcribeRecordingFile,
     detectRetakesWithLlm,
+    planAiEdit,
     proxyService,
     recordingService,
     importVideoTake,
@@ -159,6 +173,7 @@ function registerWithHandlers(
     recordingService,
     transcribeRecordingFile,
     detectRetakesWithLlm,
+    planAiEdit,
     importVideoTake,
     probeVideoSource,
     showOpenDialog
@@ -291,6 +306,48 @@ describe('main/ipc/register-handlers', () => {
     await expect(handlers.get('retake:detect-llm')!({}, {})).rejects.toThrow(/chunks/);
     await expect(handlers.get('retake:detect-llm')!({}, null)).rejects.toThrow(/chunks/);
     expect(detectRetakesWithLlm).not.toHaveBeenCalled();
+  });
+
+  test('ai-edit:plan forwards the payload, streams progress stages, and returns the plan', async () => {
+    const { handlers, planAiEdit } = registerWithHandlers();
+    const sender = {
+      send: vi.fn(),
+      isDestroyed: vi.fn().mockReturnValue(false),
+      once: vi.fn(),
+      removeListener: vi.fn()
+    };
+    const payload = { duration: 2, voiceWords: [{ text: 'hi', start: 0, end: 0.3 }] };
+
+    const result = await handlers.get('ai-edit:plan')!({ sender }, payload);
+
+    expect(planAiEdit).toHaveBeenCalledWith(
+      payload,
+      expect.objectContaining({ onProgress: expect.any(Function), signal: expect.any(AbortSignal) })
+    );
+    expect(sender.send).toHaveBeenCalledWith('ai-edit:progress', { stage: 'analyzing' });
+    expect(sender.once).toHaveBeenCalledWith('destroyed', expect.any(Function));
+    expect(sender.removeListener).toHaveBeenCalledWith('destroyed', expect.any(Function));
+    expect(result).toEqual(expect.objectContaining({ keepRanges: [{ start: 0, end: 1 }] }));
+  });
+
+  test('ai-edit:plan rejects payloads that are not an options object', async () => {
+    const { handlers, planAiEdit } = registerWithHandlers();
+    const sender = { send: vi.fn(), isDestroyed: () => false, once: vi.fn(), removeListener: vi.fn() };
+    await expect(handlers.get('ai-edit:plan')!({ sender }, null)).rejects.toThrow(/options/);
+    await expect(handlers.get('ai-edit:plan')!({ sender }, [1])).rejects.toThrow(/options/);
+    expect(planAiEdit).not.toHaveBeenCalled();
+  });
+
+  test('ai-edit:plan skips progress sends to a destroyed window', async () => {
+    const { handlers } = registerWithHandlers();
+    const sender = {
+      send: vi.fn(),
+      isDestroyed: vi.fn().mockReturnValue(true),
+      once: vi.fn(),
+      removeListener: vi.fn()
+    };
+    await handlers.get('ai-edit:plan')!({ sender }, { duration: 1 });
+    expect(sender.send).not.toHaveBeenCalled();
   });
 
   test('transcription:transcribe rejects payloads without a sourcePath', async () => {

@@ -1,5 +1,6 @@
 import path from 'node:path';
 
+import { normalizeAiEditRemovals, type AiEditRemoval } from './ai-edit';
 import { normalizeScreenTransform, type ScreenTransform } from './screen-layout';
 
 export { normalizeScreenTransform, type ScreenTransform };
@@ -10,6 +11,8 @@ export const MIN_BACKGROUND_PAN = -1;
 export const MAX_BACKGROUND_PAN = 1;
 export const EXPORT_AUDIO_PRESET_OFF = 'off';
 export const EXPORT_AUDIO_PRESET_COMPRESSED = 'compressed';
+// Rumble filter + compressor + loudness normalized to YouTube's -14 LUFS.
+export const EXPORT_AUDIO_PRESET_POLISHED = 'polished';
 export const EXPORT_VIDEO_PRESET_FAST = 'fast';
 export const EXPORT_VIDEO_PRESET_QUALITY = 'quality';
 export const DEFAULT_PIP_SIZE = 422;
@@ -25,7 +28,8 @@ export const MAX_RECORDER_START_OFFSET_MS = 10000;
 export type ScreenFitMode = 'fill' | 'fit';
 export type ExportAudioPreset =
   | typeof EXPORT_AUDIO_PRESET_OFF
-  | typeof EXPORT_AUDIO_PRESET_COMPRESSED;
+  | typeof EXPORT_AUDIO_PRESET_COMPRESSED
+  | typeof EXPORT_AUDIO_PRESET_POLISHED;
 export type ExportVideoPreset =
   | typeof EXPORT_VIDEO_PRESET_FAST
   | typeof EXPORT_VIDEO_PRESET_QUALITY;
@@ -124,6 +128,10 @@ export interface Take {
   // bad-take detection never treats screen speech as a flubbed take; used to
   // keep that speech in cuts and to label it in the transcript panel.
   systemAudioTranscriptSegments: TakeSpeechSegment[];
+  // What the last AI Edit cut and why (take-local coords). The removed rows
+  // in the transcript panel are still derived from uncovered words; this
+  // only labels them with a reason.
+  aiEditRemovals: AiEditRemoval[];
 }
 
 export interface Timeline {
@@ -335,9 +343,9 @@ export function normalizeKeyframes(rawKeyframes: unknown = []): Keyframe[] {
 }
 
 export function normalizeExportAudioPreset(value: unknown): ExportAudioPreset {
-  return value === EXPORT_AUDIO_PRESET_OFF
-    ? EXPORT_AUDIO_PRESET_OFF
-    : EXPORT_AUDIO_PRESET_COMPRESSED;
+  if (value === EXPORT_AUDIO_PRESET_OFF) return EXPORT_AUDIO_PRESET_OFF;
+  if (value === EXPORT_AUDIO_PRESET_POLISHED) return EXPORT_AUDIO_PRESET_POLISHED;
+  return EXPORT_AUDIO_PRESET_COMPRESSED;
 }
 
 export function normalizeExportVideoPreset(value: unknown): ExportVideoPreset {
@@ -376,7 +384,7 @@ export function createDefaultProject(name: unknown = 'Untitled Project'): Projec
       screenFitMode: 'fill',
       screenTransform: null,
       hideFromRecording: true,
-      exportAudioPreset: EXPORT_AUDIO_PRESET_COMPRESSED,
+      exportAudioPreset: EXPORT_AUDIO_PRESET_POLISHED,
       exportVideoPreset: EXPORT_VIDEO_PRESET_QUALITY,
       pipSize: DEFAULT_PIP_SIZE
     },
@@ -476,7 +484,8 @@ export function normalizeProjectData(rawProject: unknown, projectFolder?: string
         transcriptSegments: normalizeTakeSpeechSegments(rawTakeRecord.transcriptSegments),
         systemAudioTranscriptSegments: normalizeTakeSpeechSegments(
           rawTakeRecord.systemAudioTranscriptSegments
-        )
+        ),
+        aiEditRemovals: normalizeAiEditRemovals(rawTakeRecord.aiEditRemovals)
       };
     }),
     timeline: {

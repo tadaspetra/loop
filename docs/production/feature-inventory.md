@@ -153,6 +153,31 @@ Acceptance criteria:
   count, and neighbors are never merged across a removed take so flub audio
   cannot survive inside a kept section.
 
+### C2. AI Edit
+
+- The toolbar's "AI Edit" button produces a concise, polished cut of the target take in one step (transcribing it first when it has no transcript yet). It edits from the whole recording and replaces the take's sections as a single undo step, so earlier cuts on that take are replaced.
+- Main process (`ai-edit-service.ts`) runs, in parallel and on-device:
+  - a voice loudness envelope (`audio-envelope-service.ts`: mono 16 kHz PCM streamed from ffmpeg, one RMS dBFS value per 10 ms);
+  - screen activity (`screen-activity-service.ts`: the proxy, or the screen file, sampled at 4 fps as 160x90 grayscale on a 16x9 grid). Each sample is still, a meaningful change (a cell ≥30% changed or ≥0.6% of the unmasked frame), or a major change (≥8%). Cells busy in ≥20% of the surrounding ±20 s (camera tiles in a call, spinners, clocks) are masked, never counting the judged sample itself; when over 70% of cells are busy (a full-screen video) nothing is masked. These thresholds were calibrated on real recordings, where UI changes light up 100+ changed pixels per cell and face tiles or cursor motion stay under 30.
+- Content decisions (`ai-edit-llm-service.ts`, OpenAI chat completions with `OPENAI_API_KEY`, model `OPENAI_AI_EDIT_MODEL`, default `gpt-5.6-sol`): the transcript goes out with every word numbered, interleaved with screen-change markers, screen-audio speech and silences ≥2 s. Up to 24 low-detail 640px screenshots are attached, one shortly after speech starts and one after each settled major change, at least 10 s apart; `AI_EDIT_SEND_FRAMES=false` keeps them local. The model returns word-number cuts (filler phrases, false starts, retakes, repetition, tangents, off-topic, meta/aside, dead talk) with a reason. A second review call reads the edited transcript with each cut inline, restores cuts that break meaning or flow, and trims surviving padding (kept words only). Every range is validated against the offered word numbers and reasons, and a response cutting over 60% of the words is rejected. The renderer's deterministic retake detectors travel as hints the reviewer can restore.
+- The pure planner (`ai-edit-plan.ts`) then:
+  - removes "um/uh"-type fillers by exact word;
+  - shapes each pause between kept words to 0.15 s mid-phrase, 0.25 s at a clause, 0.4 s at a sentence end, and 0.65 s at a topic change (a sentence end followed by ≥1.2 s), but only when trimming saves ≥0.25 s;
+  - keeps 60% of a kept pause as release after the last word, and caps onset before the next word at 0.12 s, which drops most breaths;
+  - snaps every cut to the quietest 10 ms within 50 ms of its nominal point, with ties going to the nominal point;
+  - keeps silent screen changes (0.3 s before to 1 s after, with still time around them compressed to 0.3 s) and never trims protected system audio or screen-audio speech;
+  - trims lead-in to 0.25 s and tail to 0.6 s.
+- Removed passages show in the transcript panel as Removed rows labelled with their reason (`take.aiEditRemovals`, persisted). Restore works as for bad takes.
+- Without an OpenAI key, or when the LLM fails, the deterministic edit still applies (fillers, exact retakes, pauses, screen-aware silences) and the status line says what was skipped.
+
+Acceptance criteria:
+
+- AI Edit is a single undo step. A failure, or a timeline edit while it runs, leaves the timeline unchanged with a visible status.
+- No kept word is ever clipped by a cut. Removed words are fully inside cuts. Keep ranges are sorted, disjoint and inside the take.
+- Analysis failures (audio, screen) and LLM failures (unavailable, planning, review) degrade to notes in the status line, never a failed edit. An edit that would remove every word is refused.
+- Media paths are validated in the main process (absolute, existing files) before ffmpeg reads them, and input arrays are bounded.
+- Transcribe & Cut replacing a take's sections clears that take's AI Edit labels.
+
 ### C3. Section computation
 
 - App computes timeline sections from speech segments with padding and overlap merge.
@@ -314,10 +339,21 @@ Acceptance criteria:
   ffmpeg `astats` for per-channel RMS; one-sided stereo inputs get a `pan`
   rebalance prepended to each audio chain reading that input so the mic plays
   centered at recorded loudness instead of quiet in one ear.
+- Export audio presets: Off (untouched), Compressed (gentle `acompressor`), and
+  Polished, the default for new projects (an 80 Hz high-pass, the same
+  compressor, and two-pass `loudnorm` to YouTube's -14 LUFS / -1.5 dBTP / LRA
+  11). Polished first replays only the per-section audio chains, concatenated
+  without video, into `loudnorm`'s analyser, then renders with linear
+  normalization from the measured values and resamples to 48 kHz. Projects
+  saved before the preset existed keep Compressed.
 
 Acceptance criteria:
 
 - No-section render request fails fast with explicit error.
+- A failed, unreadable, or silent (`-inf`) loudness measurement falls back to
+  single-pass `loudnorm` instead of failing the render; aborting during the
+  measurement still cancels the render. Preview renders and Premiere export
+  never apply the preset.
 - Takes referenced by sections must exist or render fails clearly.
 - FPS probing chooses stable target fps and enforces CFR output.
 - Each audio-carrying input file is channel-probed once per render regardless

@@ -21,6 +21,11 @@ import type { computeSections } from '../services/sections-service';
 import type { generatePreview } from '../services/preview-render-service';
 import type { transcribeRecordingFile } from '../services/transcription-service';
 import { RetakeLlmUnavailableError } from '../services/retake-llm-service';
+import type {
+  AiEditProgressStage,
+  PlanAiEditOptions,
+  PlanAiEditResult
+} from '../services/ai-edit-service';
 import type { detectRetakesWithLlm } from '../services/retake-llm-service';
 import type * as proxyServiceModule from '../services/proxy-service';
 import type * as recordingServiceModule from '../services/recording-service';
@@ -39,6 +44,10 @@ type GeneratePreview = typeof generatePreview;
 type TranscribeRecordingFile = (
   opts: Parameters<typeof transcribeRecordingFile>[0]
 ) => ReturnType<typeof transcribeRecordingFile>;
+type PlanAiEdit = (
+  opts: PlanAiEditOptions,
+  deps: { onProgress?: (stage: AiEditProgressStage) => void; signal?: AbortSignal }
+) => Promise<PlanAiEditResult>;
 type DetectRetakesWithLlm = (
   opts: Parameters<typeof detectRetakesWithLlm>[0]
 ) => ReturnType<typeof detectRetakesWithLlm>;
@@ -71,6 +80,7 @@ export function registerIpcHandlers({
   generatePreview,
   transcribeRecordingFile,
   detectRetakesWithLlm,
+  planAiEdit,
   proxyService,
   recordingService,
   importVideoTake,
@@ -92,6 +102,7 @@ export function registerIpcHandlers({
   generatePreview: GeneratePreview;
   transcribeRecordingFile: TranscribeRecordingFile;
   detectRetakesWithLlm: DetectRetakesWithLlm;
+  planAiEdit: PlanAiEdit;
   proxyService: ProxyService;
   recordingService: RecordingService;
   importVideoTake: ImportVideoTake;
@@ -421,6 +432,36 @@ export function registerIpcHandlers({
 
   ipcMain.handle('compute-sections', async (_event, opts: unknown) => {
     return computeSections(opts as Parameters<ComputeSections>[0]);
+  });
+
+  ipcMain.handle('ai-edit:plan', async (event: IpcMainInvokeEvent, opts: unknown) => {
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
+      throw new Error('ai-edit:plan requires an options object');
+    }
+    const controller = new AbortController();
+    activeFfmpegAborts.add(controller);
+    const onSenderDestroy = () => controller.abort();
+    event.sender.once('destroyed', onSenderDestroy);
+    try {
+      return await planAiEdit(opts as PlanAiEditOptions, {
+        signal: controller.signal,
+        onProgress: (stage) => {
+          if (event.sender.isDestroyed()) return;
+          try {
+            event.sender.send('ai-edit:progress', { stage });
+          } catch (error) {
+            console.warn('ai-edit:progress send failed:', error);
+          }
+        }
+      });
+    } finally {
+      activeFfmpegAborts.delete(controller);
+      try {
+        event.sender.removeListener('destroyed', onSenderDestroy);
+      } catch {
+        // Sender may already be gone; ignore.
+      }
+    }
   });
 
   ipcMain.handle('retake:detect-llm', async (_event, opts: unknown) => {

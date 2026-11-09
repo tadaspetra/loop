@@ -46,9 +46,9 @@ describe('main/services/project-service integration', () => {
     expect(fs.existsSync(path.join(first.projectPath, 'project.json'))).toBe(true);
     expect(fs.existsSync(path.join(second.projectPath, 'project.json'))).toBe(true);
     expect(second.projectPath).not.toBe(first.projectPath);
-    expect(first.project.settings.exportAudioPreset).toBe('compressed');
+    expect(first.project.settings.exportAudioPreset).toBe('polished');
     expect(first.project.settings.exportVideoPreset).toBe('quality');
-    expect(second.project.settings.exportAudioPreset).toBe('compressed');
+    expect(second.project.settings.exportAudioPreset).toBe('polished');
     expect(second.project.settings.exportVideoPreset).toBe('quality');
   });
 

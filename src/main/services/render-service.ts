@@ -5,6 +5,7 @@ import ffmpegStatic from 'ffmpeg-static';
 import { ensureDirectory, fs } from '../infra/file-system';
 import {
   EXPORT_AUDIO_PRESET_COMPRESSED,
+  EXPORT_AUDIO_PRESET_POLISHED,
   normalizeAudioSource,
   normalizeBackgroundPan,
   normalizeBackgroundZoom,
@@ -218,12 +219,77 @@ export function assertFilePath(filePath: string | null, label: string): asserts 
 }
 
 function buildExportAudioLabel(exportAudioPreset: ExportAudioPreset): string {
-  if (exportAudioPreset !== EXPORT_AUDIO_PRESET_COMPRESSED) {
+  if (
+    exportAudioPreset !== EXPORT_AUDIO_PRESET_COMPRESSED &&
+    exportAudioPreset !== EXPORT_AUDIO_PRESET_POLISHED
+  ) {
     return 'audio_out';
   }
 
   // Keep the first preset conservative so dialog remains natural while peaks get leveled.
   return 'audio_final';
+}
+
+const COMPRESSOR_FILTER = 'acompressor=threshold=0.125:ratio=3:attack=20:release=250:makeup=1.5';
+
+// Polished: a rumble high-pass, the same gentle compressor, then loudness
+// normalized to YouTube's -14 LUFS with a -1.5 dBTP ceiling.
+export const POLISHED_LOUDNESS = { I: -14, TP: -1.5, LRA: 11 } as const;
+const POLISHED_PRE_CHAIN = `highpass=f=80,${COMPRESSOR_FILTER}`;
+const LOUDNORM_TARGET = `loudnorm=I=${POLISHED_LOUDNESS.I}:TP=${POLISHED_LOUDNESS.TP}:LRA=${POLISHED_LOUDNESS.LRA}`;
+
+export interface LoudnormMeasurement {
+  inputI: string;
+  inputTp: string;
+  inputLra: string;
+  inputThresh: string;
+  targetOffset: string;
+}
+
+/**
+ * Reads loudnorm's first-pass JSON from ffmpeg stderr. Values are kept as
+ * the strings ffmpeg printed (already two-decimal), and rejected unless
+ * every one is a finite number — silent input reports "-inf", which cannot
+ * drive a linear second pass.
+ */
+export function parseLoudnormMeasurement(stderr: unknown): LoudnormMeasurement | null {
+  if (typeof stderr !== 'string') return null;
+  const start = stderr.lastIndexOf('{');
+  const end = stderr.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(stderr.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const pick = (key: string): string | null => {
+    const value = parsed[key];
+    if (typeof value !== 'string' || !/^-?\d+(\.\d+)?$/.test(value.trim())) return null;
+    return value.trim();
+  };
+  const inputI = pick('input_i');
+  const inputTp = pick('input_tp');
+  const inputLra = pick('input_lra');
+  const inputThresh = pick('input_thresh');
+  const targetOffset = pick('target_offset');
+  if (!inputI || !inputTp || !inputLra || !inputThresh || !targetOffset) return null;
+  return { inputI, inputTp, inputLra, inputThresh, targetOffset };
+}
+
+export function buildPolishedMeasureFilter(): string {
+  return `${POLISHED_PRE_CHAIN},${LOUDNORM_TARGET}:print_format=json`;
+}
+
+export function buildPolishedAudioFilter(measurement: LoudnormMeasurement | null): string {
+  const loudnorm = measurement
+    ? `${LOUDNORM_TARGET}:measured_I=${measurement.inputI}:measured_TP=${measurement.inputTp}:measured_LRA=${measurement.inputLra}:measured_thresh=${measurement.inputThresh}:offset=${measurement.targetOffset}:linear=true`
+    : LOUDNORM_TARGET;
+  // loudnorm upsamples internally; bring the result back to 48 kHz. The
+  // aformat pin keeps the source's mono/stereo layout: without it ffmpeg 6.0
+  // cannot negotiate a channel layout between aresample and the AAC encoder
+  // and the whole render fails ("Cannot select channel layout").
+  return `${POLISHED_PRE_CHAIN},${loudnorm},aresample=48000,aformat=channel_layouts=mono|stereo`;
 }
 
 /**
@@ -587,6 +653,52 @@ function buildRenderProgressUpdate(
   };
 }
 
+/**
+ * First loudness pass for the polished preset: the same per-section audio
+ * chains, concatenated without video, through the polished chain into
+ * loudnorm's analyser. Audio-only, so it costs a fraction of the render.
+ * Any failure falls back to single-pass normalization.
+ */
+async function measureEditedLoudness({
+  inputArgs,
+  audioFilterParts,
+  sectionCount,
+  ffmpegPath,
+  runFfmpegProcess,
+  signal,
+  onProgress
+}: {
+  inputArgs: string[];
+  audioFilterParts: string[];
+  sectionCount: number;
+  ffmpegPath: string;
+  runFfmpegProcess: typeof runFfmpeg;
+  signal?: AbortSignal;
+  onProgress: ((update: RenderProgressUpdate) => void) | null;
+}): Promise<LoudnormMeasurement | null> {
+  onProgress?.({ phase: 'analyzing', percent: 0, status: 'Measuring loudness...' });
+  const labels = Array.from({ length: sectionCount }, (_, index) => `[sa${index}]`).join('');
+  const graph = [
+    ...audioFilterParts,
+    `${labels}concat=n=${sectionCount}:v=0:a=1[audio_out]`,
+    `[audio_out]${buildPolishedMeasureFilter()}[audio_measure]`
+  ].join(';');
+  try {
+    const { stderr } = await runFfmpegProcess({
+      ffmpegPath,
+      args: [...inputArgs, '-filter_complex', graph, '-map', '[audio_measure]', '-f', 'null', '-'],
+      signal
+    });
+    const measurement = parseLoudnormMeasurement(stderr);
+    if (!measurement) console.warn('[render-composite] Loudness measurement unreadable; single pass');
+    return measurement;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    console.warn('[render-composite] Loudness measurement failed; single pass:', error);
+    return null;
+  }
+}
+
 export async function renderComposite(
   opts: RenderCompositeOptions = {},
   deps: RenderCompositeDeps = {}
@@ -711,6 +823,14 @@ export async function renderComposite(
 
   const hasImageSections = sections.some((s) => s.imagePath);
   const filterParts: string[] = [];
+  // Audio chains are also kept on their own so the polished preset can
+  // replay just the edited audio to measure its loudness.
+  const audioFilterParts: string[] = [];
+  const pushAudio = (part: string) => {
+    filterParts.push(part);
+    audioFilterParts.push(part);
+  };
+
   for (let index = 0; index < sections.length; index += 1) {
     const section = sections[index];
     const { screenIdx, imageIdx, screenStartOffsetMs } = sectionInputs[index];
@@ -790,7 +910,7 @@ export async function renderComposite(
       // Mix mic + system audio so viewers hear both the presenter and the
       // system/desktop sound at the same time. amix normalizes levels by
       // default (1/n scaling); we keep that to avoid clipping.
-      filterParts.push(
+      pushAudio(
         buildShiftedAudioTrim(
           `[${micInputIdx}:a]`,
           sectionStart,
@@ -800,7 +920,7 @@ export async function renderComposite(
           micRebalanceFilter
         )
       );
-      filterParts.push(
+      pushAudio(
         buildShiftedAudioTrim(
           `[${screenIdx}:a]`,
           sectionStart,
@@ -810,11 +930,11 @@ export async function renderComposite(
           panFilterByInputIdx.get(screenIdx) ?? null
         )
       );
-      filterParts.push(
+      pushAudio(
         `[sa${index}m][sa${index}s]amix=inputs=2:duration=longest:dropout_transition=0[sa${index}]`
       );
     } else {
-      filterParts.push(
+      pushAudio(
         buildShiftedAudioTrim(
           `[${micInputIdx}:a]`,
           sectionStart,
@@ -837,10 +957,19 @@ export async function renderComposite(
   // (that was the "audio drifts later into the export" regression).
   filterParts.push(`${screenLabels}concat=n=${sections.length}:v=1:a=1[screen_raw][audio_out]`);
   const exportAudioLabel = buildExportAudioLabel(exportAudioPreset);
-  if (exportAudioLabel === 'audio_final') {
-    filterParts.push(
-      '[audio_out]acompressor=threshold=0.125:ratio=3:attack=20:release=250:makeup=1.5[audio_final]'
-    );
+  if (exportAudioPreset === EXPORT_AUDIO_PRESET_POLISHED) {
+    const measurement = await measureEditedLoudness({
+      inputArgs: args,
+      audioFilterParts,
+      sectionCount: sections.length,
+      ffmpegPath,
+      runFfmpegProcess,
+      signal: deps.signal,
+      onProgress
+    });
+    filterParts.push(`[audio_out]${buildPolishedAudioFilter(measurement)}[audio_final]`);
+  } else if (exportAudioLabel === 'audio_final') {
+    filterParts.push(`[audio_out]${COMPRESSOR_FILTER}[audio_final]`);
   }
 
   if (hasCamera) {

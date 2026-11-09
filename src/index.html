@@ -91,7 +91,8 @@
           <span class="uppercase tracking-wider text-neutral-500">Export audio</span>
           <select id="exportAudioPreset" class="field px-2.5 py-1.5">
             <option value="off">Off</option>
-            <option value="compressed" selected>Compressed</option>
+            <option value="compressed">Compressed</option>
+            <option value="polished" selected>Polished (YouTube)</option>
           </select>
         </label>
         <label
@@ -546,6 +547,13 @@
             class="btn btn-secondary px-3.5 py-1.5"
           >
             Remove Bad Takes
+          </button>
+          <button
+            id="aiEditBtn"
+            title="Cut fillers, retakes, tangents and dead air, and tighten pauses into a concise, polished edit (transcribes first if needed)"
+            class="btn btn-secondary px-3.5 py-1.5"
+          >
+            AI Edit
           </button>
           <span id="transcribeCutStatus" class="hidden text-[11px] text-neutral-500"></span>
         </div>

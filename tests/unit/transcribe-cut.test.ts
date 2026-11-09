@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import {
   buildSectionLayerTranscripts,
+  findTakeById,
   replaceTakeSections,
   resolveTakeTranscriptLayers,
   resolveTargetTakeId,
@@ -299,6 +300,26 @@ describe('renderer/features/timeline/transcribe-cut', () => {
     test('returns null when nothing matches', () => {
       expect(resolveTargetTakeId({ sections: [], selectedSectionId: null, takes })).toBeNull();
       expect(resolveTargetTakeId({ sections, selectedSectionId: null, takes: [] })).toBeNull();
+    });
+  });
+
+  describe('findTakeById', () => {
+    test('returns the take object currently in the list, not an earlier copy', () => {
+      // A project save swaps in fresh take objects; a reference captured
+      // before a long await must be re-resolved or its writes are lost.
+      const stale = { id: 'take-1', transcriptSegments: [] as unknown[] };
+      const live = { id: 'take-1', transcriptSegments: [] as unknown[] };
+      const found = findTakeById([{ id: 'take-0' }, live], stale.id);
+      expect(found).toBe(live);
+      expect(found).not.toBe(stale);
+    });
+
+    test('returns null when the take is gone or inputs are missing', () => {
+      expect(findTakeById([{ id: 'take-1' }], 'take-2')).toBeNull();
+      expect(findTakeById([{ id: 'take-1' }], '')).toBeNull();
+      expect(findTakeById(null, 'take-1')).toBeNull();
+      expect(findTakeById(undefined, 'take-1')).toBeNull();
+      expect(findTakeById([null as unknown as { id: string }], 'take-1')).toBeNull();
     });
   });
 

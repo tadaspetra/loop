@@ -2046,4 +2046,100 @@ describe('main/services/render-service', () => {
     expect(argString).toContain("overlay=x='10':y='10'");
     expect(argString).not.toContain('if(gte(T,');
   });
+
+  describe('polished export audio preset', () => {
+    const LOUDNORM_JSON = [
+      '[Parsed_loudnorm_2 @ 0x1]',
+      '{',
+      '	"input_i" : "-23.10",',
+      '	"input_tp" : "-4.20",',
+      '	"input_lra" : "5.30",',
+      '	"input_thresh" : "-33.50",',
+      '	"output_i" : "-14.02",',
+      '	"target_offset" : "0.40"',
+      '}'
+    ].join('\n');
+
+    async function renderPolished(measureStderr: string | Error) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-render-polished-'));
+      const screenPath = path.join(tmpDir, 'screen.webm');
+      fs.writeFileSync(screenPath, 'screen', 'utf8');
+      const calls: string[][] = [];
+      const progress: Array<{ phase?: string }> = [];
+      await renderComposite(
+        {
+          outputFolder: path.join(tmpDir, 'out'),
+          takes: [{ id: 'take-1', screenPath, cameraPath: null }],
+          sections: [
+            { takeId: 'take-1', sourceStart: 0, sourceEnd: 1.25 },
+            { takeId: 'take-1', sourceStart: 2, sourceEnd: 3 }
+          ],
+          keyframes: [
+            { time: 0, pipX: 10, pipY: 10, pipVisible: false, cameraFullscreen: false }
+          ] as Keyframe[],
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          exportAudioPreset: 'polished'
+        },
+        {
+          ffmpegPath: '/usr/bin/ffmpeg',
+          now: () => 1,
+          probeVideoFpsWithFfmpeg: async () => 30,
+          onProgress: (update) => progress.push(update),
+          runFfmpeg: async ({ args = [] } = {}) => {
+            if (isChannelProbeCall(args)) return { stderr: '' };
+            calls.push(args);
+            if (args.join(' ').includes('print_format=json')) {
+              if (measureStderr instanceof Error) throw measureStderr;
+              return { stderr: measureStderr };
+            }
+            return { stderr: '' };
+          }
+        }
+      );
+      return { calls, progress };
+    }
+
+    test('measures loudness of the edited audio first, without touching video', async () => {
+      const { calls, progress } = await renderPolished(LOUDNORM_JSON);
+      expect(calls).toHaveLength(2);
+      const measure = calls[0].join(' ');
+      expect(measure).toContain('concat=n=2:v=0:a=1[audio_out]');
+      expect(measure).toContain(
+        '[audio_out]highpass=f=80,acompressor=threshold=0.125:ratio=3:attack=20:release=250:makeup=1.5,loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json[audio_measure]'
+      );
+      expect(measure).toContain('-map [audio_measure]');
+      expect(measure).not.toContain('[sv0]');
+      expect(calls[0].slice(-3)).toEqual(['-f', 'null', '-']);
+      expect(progress[0]).toEqual(expect.objectContaining({ phase: 'analyzing' }));
+    });
+
+    test('then applies linear loudness normalization with the measured values', async () => {
+      const { calls } = await renderPolished(LOUDNORM_JSON);
+      const render = calls[1].join(' ');
+      expect(render).toContain(
+        '[audio_out]highpass=f=80,acompressor=threshold=0.125:ratio=3:attack=20:release=250:makeup=1.5,loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=-23.10:measured_TP=-4.20:measured_LRA=5.30:measured_thresh=-33.50:offset=0.40:linear=true,aresample=48000,aformat=channel_layouts=mono|stereo[audio_final]'
+      );
+      expect(render).toContain('-map [audio_final]');
+    });
+
+    test('pins a mono/stereo layout after resampling so the AAC encoder can negotiate', async () => {
+      // ffmpeg 6.0 fails "Cannot select channel layout" on loudnorm,aresample -> aac.
+      for (const measureStderr of [LOUDNORM_JSON, 'no json here']) {
+        const { calls } = await renderPolished(measureStderr);
+        const render = calls[calls.length - 1].join(' ');
+        expect(render).toMatch(/aresample=48000,aformat=channel_layouts=mono\|stereo\[audio_final\]/);
+      }
+    });
+
+    test('falls back to single-pass loudness normalization when measuring fails', async () => {
+      for (const failure of [new Error('measure crashed'), 'no json here', LOUDNORM_JSON.replace('-23.10', '-inf')]) {
+        const { calls } = await renderPolished(failure);
+        const render = calls[calls.length - 1].join(' ');
+        expect(render).toContain(
+          '[audio_out]highpass=f=80,acompressor=threshold=0.125:ratio=3:attack=20:release=250:makeup=1.5,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=mono|stereo[audio_final]'
+        );
+      }
+    });
+  });
 });

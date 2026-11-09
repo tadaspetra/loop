@@ -1,3 +1,4 @@
+import type { AiEditRemoval } from './domain/ai-edit';
 import type { ProjectData, RecoveryTake } from './domain/project';
 
 export interface PremiereExportResult {
@@ -165,6 +166,58 @@ export interface MediaAccessResult {
   granted: boolean;
 }
 
+export interface AiEditTimedText {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface AiEditTimeRange {
+  start: number;
+  end: number;
+}
+
+export interface PlanAiEditRequest {
+  duration: number;
+  // File carrying the voice (for the loudness envelope), offset into the take.
+  voice: { path: string; offsetSec: number } | null;
+  // Screen video to analyse (the proxy when one exists).
+  screen: { path: string; offsetSec: number } | null;
+  voiceWords: AiEditTimedText[];
+  systemWords: AiEditTimedText[];
+  protectedRanges: AiEditTimeRange[];
+  retakeRanges: AiEditTimeRange[];
+}
+
+export type AiEditNote =
+  | 'llm-unavailable'
+  | 'llm-failed'
+  | 'review-failed'
+  | 'audio-analysis-failed'
+  | 'screen-analysis-failed';
+
+export type AiEditProgressStage =
+  | 'analyzing'
+  | 'capturing-frames'
+  | 'planning'
+  | 'reviewing'
+  | 'finalizing';
+
+export interface PlanAiEditResponse {
+  keepRanges: AiEditTimeRange[];
+  removals: AiEditRemoval[];
+  stats: {
+    originalSec: number;
+    editedSec: number;
+    fillerCount: number;
+    contentCutCount: number;
+    pauseTrimmedSec: number;
+  };
+  summary: string | null;
+  model: string | null;
+  notes: AiEditNote[];
+}
+
 export interface ElectronApi {
   saveVideo: (buffer: ArrayBuffer, folder: string, suffix?: string) => Promise<string>;
   pickFolder: (opts?: { title?: string; buttonLabel?: string }) => Promise<string | null>;
@@ -217,6 +270,8 @@ export interface ElectronApi {
     sourcePath: string;
     languageCode?: string;
   }) => Promise<TranscribeRecordingResult>;
+  planAiEdit: (opts: PlanAiEditRequest) => Promise<PlanAiEditResponse>;
+  onAiEditProgress: (listener: (stage: AiEditProgressStage) => void) => () => void;
   detectRetakesLlm: (opts: {
     chunks: Array<{ index: number; text: string; gapAfterSec?: number }>;
   }) => Promise<

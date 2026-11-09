@@ -162,9 +162,58 @@ describe('shared/domain/project', () => {
       '/tmp/my-project'
     );
 
+    const polishedProject = normalizeProjectData(
+      { settings: { exportAudioPreset: 'polished' } },
+      '/tmp/my-project'
+    );
+    const offProject = normalizeProjectData(
+      { settings: { exportAudioPreset: 'off' } },
+      '/tmp/my-project'
+    );
+
     expect(compressedProject.settings.exportAudioPreset).toBe('compressed');
+    expect(polishedProject.settings.exportAudioPreset).toBe('polished');
+    expect(offProject.settings.exportAudioPreset).toBe('off');
     expect(fallbackProject.settings.exportAudioPreset).toBe('compressed');
-    expect(createDefaultProject('Demo').settings.exportAudioPreset).toBe('compressed');
+  });
+
+  test('new projects default to the polished export audio preset; saved projects keep theirs', () => {
+    expect(createDefaultProject('Demo').settings.exportAudioPreset).toBe('polished');
+    // A project saved before the preset existed (no field) keeps the
+    // compressor it always exported with.
+    expect(normalizeProjectData({ settings: {} }).settings.exportAudioPreset).toBe('compressed');
+  });
+
+  test('normalizeProjectData round-trips take aiEditRemovals and drops malformed entries', () => {
+    const project = normalizeProjectData(
+      {
+        takes: [
+          {
+            id: 'take-1',
+            screenPath: 'screen.webm',
+            duration: 10,
+            sections: [],
+            aiEditRemovals: [
+              { start: 4, end: 5, reason: 'tangent', text: ' by the   way ' },
+              { start: 1, end: 1.2, reason: 'filler', text: 'um' },
+              { start: 2, end: 1, reason: 'filler', text: 'backwards' },
+              { start: 3, end: 3.5, reason: 'boring', text: 'unknown reason' },
+              'nope'
+            ]
+          },
+          { id: 'take-2', screenPath: 'screen2.webm', duration: 5, sections: [] }
+        ]
+      },
+      '/tmp/my-project'
+    );
+
+    expect(project.takes[0].aiEditRemovals).toEqual([
+      { start: 1, end: 1.2, reason: 'filler', text: 'um' },
+      { start: 4, end: 5, reason: 'tangent', text: 'by the way' }
+    ]);
+    expect(project.takes[1].aiEditRemovals).toEqual([]);
+    const reloaded = normalizeProjectData(JSON.parse(JSON.stringify(project)), '/tmp/my-project');
+    expect(reloaded.takes[0].aiEditRemovals).toEqual(project.takes[0].aiEditRemovals);
   });
 
   test('normalizeExportVideoPreset preserves fast and falls back to quality', () => {

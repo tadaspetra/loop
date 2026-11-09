@@ -1,7 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import url from 'node:url';
 
-import type { ElectronApi, RenderProgressUpdate, ProxyProgressUpdate } from './shared/electron-api';
+import type {
+  AiEditProgressStage,
+  ElectronApi,
+  RenderProgressUpdate,
+  ProxyProgressUpdate
+} from './shared/electron-api';
 
 function toFileUrl(filePath: string | null | undefined): string {
   const value = String(filePath || '');
@@ -61,6 +66,14 @@ const electronApi: ElectronApi = {
   importVideoTake: (opts) => ipcRenderer.invoke('media:import-video-take', opts),
   transcribeRecording: (opts) => ipcRenderer.invoke('transcription:transcribe', opts),
   detectRetakesLlm: (opts) => ipcRenderer.invoke('retake:detect-llm', opts),
+  planAiEdit: (opts) => ipcRenderer.invoke('ai-edit:plan', opts),
+  onAiEditProgress: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    const handler = (_event: unknown, payload: { stage: AiEditProgressStage }) =>
+      listener(payload?.stage);
+    ipcRenderer.on('ai-edit:progress', handler);
+    return () => ipcRenderer.removeListener('ai-edit:progress', handler);
+  },
   generateProxy: (opts) => ipcRenderer.invoke('proxy:generate', opts),
   onProxyProgress: (listener) => {
     if (typeof listener !== 'function') return () => {};

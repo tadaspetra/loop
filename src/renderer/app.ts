@@ -42,6 +42,7 @@ import {
 } from './features/timeline/camera-sync';
 import {
   buildSectionLayerTranscripts,
+  findTakeById,
   replaceTakeSections,
   resolveTakeTranscriptLayers,
   resolveTargetTakeId,
@@ -50,6 +51,14 @@ import {
   transcriptLayerLabel
 } from './features/timeline/transcribe-cut';
 import { resolvePlaybackAdvance } from './features/timeline/playback-advance';
+import {
+  AI_EDIT_REASON_LABELS,
+  buildAiEditRequest,
+  buildTakeSectionsFromKeepRanges,
+  describeAiEditProgress,
+  describeAiEditResult,
+  findRemovalReason
+} from './features/ai-edit/ai-edit-utils';
 import { getTakePlaybackSources } from './features/timeline/take-playback-sources';
 import {
   getWaveformDecodeSources,
@@ -615,6 +624,7 @@ const MIN_SECTION_PAN = -1;
 const MAX_SECTION_PAN = 1;
 const EXPORT_AUDIO_PRESET_OFF = 'off';
 const EXPORT_AUDIO_PRESET_COMPRESSED = 'compressed';
+const EXPORT_AUDIO_PRESET_POLISHED = 'polished';
 const EXPORT_VIDEO_PRESET_FAST = 'fast';
 const EXPORT_VIDEO_PRESET_QUALITY = 'quality';
 
@@ -644,9 +654,9 @@ function clampSectionPan(value) {
 }
 
 function normalizeExportAudioPreset(value) {
-  return value === EXPORT_AUDIO_PRESET_OFF
-    ? EXPORT_AUDIO_PRESET_OFF
-    : EXPORT_AUDIO_PRESET_COMPRESSED;
+  if (value === EXPORT_AUDIO_PRESET_OFF) return EXPORT_AUDIO_PRESET_OFF;
+  if (value === EXPORT_AUDIO_PRESET_POLISHED) return EXPORT_AUDIO_PRESET_POLISHED;
+  return EXPORT_AUDIO_PRESET_COMPRESSED;
 }
 
 function normalizeExportVideoPreset(value) {
@@ -2105,7 +2115,10 @@ function buildRemovedTakeRow(takeId, removed, voiceLayer) {
   header.className = 'flex items-center justify-between gap-2';
   const meta = document.createElement('div');
   meta.className = 'text-xs text-amber-600/80 font-mono tabular-nums';
-  meta.textContent = `Removed · ${Math.max(0, removed.end - removed.start).toFixed(1)}s`;
+  const take = activeProject?.takes?.find((candidate) => candidate.id === takeId);
+  const reason = findRemovalReason(removed, take?.aiEditRemovals);
+  const reasonText = reason ? ` · ${AI_EDIT_REASON_LABELS[reason]}` : '';
+  meta.textContent = `Removed${reasonText} · ${Math.max(0, removed.end - removed.start).toFixed(1)}s`;
   const restoreBtn = document.createElement('button');
   restoreBtn.type = 'button';
   restoreBtn.className =
@@ -3959,7 +3972,8 @@ async function recoverOrphansForProject(projectPath) {
               cameraProxyPath: null,
               sections,
               transcriptSegments: [],
-              systemAudioTranscriptSegments: []
+              systemAudioTranscriptSegments: [],
+              aiEditRemovals: []
             });
           }
 
@@ -4573,7 +4587,8 @@ async function stopRecordingImpl() {
         systemAudioSegments: [...systemAudioActivitySegments],
         sections: sectionsForTimeline,
         transcriptSegments: [],
-        systemAudioTranscriptSegments: []
+        systemAudioTranscriptSegments: [],
+        aiEditRemovals: []
       });
     }
 
@@ -6583,7 +6598,8 @@ async function addImportedTakeToTimeline({
     systemAudioSegments: [],
     sections,
     transcriptSegments: [],
-    systemAudioTranscriptSegments: []
+    systemAudioTranscriptSegments: [],
+    aiEditRemovals: []
   });
 
   let appendResult;
@@ -7004,6 +7020,7 @@ editorExportPremiereBtn.addEventListener('click', async () => {
 
 const transcribeCutBtn = document.getElementById('transcribeCutBtn');
 const removeBadTakesBtn = document.getElementById('removeBadTakesBtn');
+const aiEditBtn = document.getElementById('aiEditBtn');
 const transcribeCutStatusEl = document.getElementById('transcribeCutStatus');
 let transcribeCutInFlight = false;
 
@@ -7021,12 +7038,17 @@ function resolveTranscribeCutTarget() {
     selectedSectionId: editorState.selectedSectionId,
     takes: activeProject?.takes || []
   });
-  return takeId ? activeProject?.takes?.find((t) => t.id === takeId) || null : null;
+  return takeId ? findActiveTake(takeId) : null;
+}
+
+function findActiveTake(takeId) {
+  return findTakeById(activeProject?.takes, takeId);
 }
 
 function setTranscribeCutButtonsDisabled(disabled) {
   if (transcribeCutBtn) transcribeCutBtn.disabled = disabled;
   if (removeBadTakesBtn) removeBadTakesBtn.disabled = disabled;
+  if (aiEditBtn) aiEditBtn.disabled = disabled;
 }
 
 // Shared refresh after any wholesale section change (cut, bad-take removal,
@@ -7048,6 +7070,71 @@ function refreshTimelineAfterSectionsChange(selectedSectionId) {
 }
 
 /**
+ * Transcribes every audio layer of a take in parallel and stores the words
+ * on it: voice words in `transcriptSegments`, screen-audio words in
+ * `systemAudioTranscriptSegments`. Returns null when the project changed
+ * while transcribing. Throws when the voice (or the only layer) fails; a
+ * failed screen-audio layer only loses its words and sets a note. The
+ * returned `take` is the live take object the words were written to.
+ */
+async function transcribeTakeLayers(take, sources, projectSession) {
+  const timeoutMs = getTranscriptionTimeoutMs(Math.max(0, Number(take.duration) || 0));
+  // Every audio layer is transcribed in parallel, so speech on any of them
+  // (the voice, or screen sound such as a demo video) keeps its region.
+  const settled = await Promise.allSettled(
+    sources.map((source) =>
+      Promise.race([
+        window.electronAPI.transcribeRecording({ sourcePath: source.sourcePath }),
+        new Promise((_, reject) => {
+          setTimeout(
+            () =>
+              reject(new Error(`transcription timed out after ${Math.round(timeoutMs / 1000)}s`)),
+            timeoutMs
+          );
+        })
+      ])
+    )
+  );
+  if (!matchesActiveProjectSession(projectSession) || !editorState) return null;
+  // A save while transcribing replaced the take object; write to the live one.
+  const liveTake = findActiveTake(take.id);
+  if (!liveTake) return null;
+
+  const transcribed = sources.map((source, i) => ({ source, outcome: settled[i] }));
+  const voice = transcribed.find(({ source }) => source.role === 'voice');
+  const system = transcribed.find(({ source }) => source.role === 'system');
+  // The voice drives the cut and bad-take detection, so its failure fails
+  // the whole action; a failed system-audio layer only loses its words.
+  const required = voice || system;
+  if (required.outcome.status === 'rejected') throw required.outcome.reason;
+  let systemFailedNote = '';
+  if (voice && system?.outcome.status === 'rejected') {
+    console.warn(
+      'System audio transcription failed; cutting on the voice only:',
+      system.outcome.reason
+    );
+    systemFailedNote = ' (screen audio could not be transcribed)';
+  }
+
+  // Store word-level spoken tokens on the take (recording-time coords):
+  // Remove Bad Takes and Restore run from the voice words later without
+  // re-transcribing, and word granularity lets restart detection split
+  // inside an utterance at the exact word boundary. Screen-audio words are
+  // kept separately for protection and the transcript panel's labels.
+  const wordsFor = (entry) =>
+    entry?.outcome.status === 'fulfilled'
+      ? toTakeLocalWords(entry.outcome.value?.words || [], entry.source.offsetSec)
+      : [];
+  const spokenWords = wordsFor(voice);
+  const systemWords = wordsFor(system);
+  liveTake.transcriptSegments = spokenWords;
+  // A failed screen-audio pass keeps the words from an earlier run: the
+  // media never changes, so they still describe the same file.
+  if (system?.outcome.status === 'fulfilled') liveTake.systemAudioTranscriptSegments = systemWords;
+  return { take: liveTake, voice, system, spokenWords, systemWords, systemFailedNote };
+}
+
+/**
  * On-demand transcription and silence cutting for a take already on the
  * timeline. The take's media files are never touched: on success its timeline
  * sections are replaced with speech-cut ones (a single undo step), and any
@@ -7059,7 +7146,7 @@ async function transcribeAndCutTake() {
   if (!editorState || editorState.rendering || transcribeCutInFlight) return;
   const projectSession = getActiveProjectSession();
 
-  const take = resolveTranscribeCutTarget();
+  let take = resolveTranscribeCutTarget();
   if (!take) {
     setTranscribeCutStatus('No take on the timeline to transcribe', 'warning');
     return;
@@ -7086,56 +7173,10 @@ async function transcribeAndCutTake() {
   setTranscribeCutStatus('', 'neutral');
   try {
     const takeDuration = Math.max(0, Number(take.duration) || 0);
-    const timeoutMs = getTranscriptionTimeoutMs(takeDuration);
-    // Every audio layer is transcribed in parallel, so speech on any of them
-    // (the voice, or screen sound such as a demo video) keeps its region.
-    const settled = await Promise.allSettled(
-      sources.map((source) =>
-        Promise.race([
-          window.electronAPI.transcribeRecording({ sourcePath: source.sourcePath }),
-          new Promise((_, reject) => {
-            setTimeout(
-              () =>
-                reject(new Error(`transcription timed out after ${Math.round(timeoutMs / 1000)}s`)),
-              timeoutMs
-            );
-          })
-        ])
-      )
-    );
-    if (!matchesActiveProjectSession(projectSession) || !editorState) return;
-
-    const transcribed = sources.map((source, i) => ({ source, outcome: settled[i] }));
-    const voice = transcribed.find(({ source }) => source.role === 'voice');
-    const system = transcribed.find(({ source }) => source.role === 'system');
-    // The voice drives the cut and bad-take detection, so its failure fails
-    // the whole action; a failed system-audio layer only loses its words.
-    const required = voice || system;
-    if (required.outcome.status === 'rejected') throw required.outcome.reason;
-    let systemFailedNote = '';
-    if (voice && system?.outcome.status === 'rejected') {
-      console.warn(
-        'System audio transcription failed; cutting on the voice only:',
-        system.outcome.reason
-      );
-      systemFailedNote = ' (screen audio could not be transcribed)';
-    }
-
-    // Store word-level spoken tokens on the take (recording-time coords):
-    // Remove Bad Takes and Restore run from the voice words later without
-    // re-transcribing, and word granularity lets restart detection split
-    // inside an utterance at the exact word boundary. Screen-audio words are
-    // kept separately for protection and the transcript panel's labels.
-    const wordsFor = (entry) =>
-      entry?.outcome.status === 'fulfilled'
-        ? toTakeLocalWords(entry.outcome.value?.words || [], entry.source.offsetSec)
-        : [];
-    const spokenWords = wordsFor(voice);
-    const systemWords = wordsFor(system);
-    take.transcriptSegments = spokenWords;
-    // A failed screen-audio pass keeps the words from an earlier run: the
-    // media never changes, so they still describe the same file.
-    if (system?.outcome.status === 'fulfilled') take.systemAudioTranscriptSegments = systemWords;
+    const layers = await transcribeTakeLayers(take, sources, projectSession);
+    if (!layers) return;
+    take = layers.take;
+    const { voice, system, spokenWords, systemWords, systemFailedNote } = layers;
     if (spokenWords.length === 0 && systemWords.length === 0) {
       scheduleProjectSave();
       setTranscribeCutStatus(`No speech detected — nothing to cut${systemFailedNote}`, 'warning');
@@ -7207,6 +7248,11 @@ async function transcribeAndCutTake() {
       setTranscribeCutStatus('Timeline changed while transcribing — no cuts applied', 'warning');
       return;
     }
+    take = findActiveTake(takeId);
+    if (!take) {
+      setTranscribeCutStatus('Take is no longer on the timeline — no cuts applied', 'warning');
+      return;
+    }
 
     const { sections, replacedCount } = replaceTakeSections(
       editorState.sections,
@@ -7223,6 +7269,8 @@ async function transcribeAndCutTake() {
     // Keep the persisted take snapshot in sync with the cut (take-local
     // coordinates), matching what the recording flow stamps at append time.
     take.sections = takeLocalSections;
+    // The silence cut replaces any earlier AI Edit, so its labels go too.
+    take.aiEditRemovals = [];
     refreshTimelineAfterSectionsChange(cutSections[0].id);
     scheduleProjectSave();
     setTranscribeCutStatus(
@@ -7255,7 +7303,7 @@ async function removeBadTakesFromTimeline() {
   if (!editorState || editorState.rendering || transcribeCutInFlight) return;
   const projectSession = getActiveProjectSession();
 
-  const take = resolveTranscribeCutTarget();
+  let take = resolveTranscribeCutTarget();
   if (!take) {
     setTranscribeCutStatus('No take on the timeline', 'warning');
     return;
@@ -7325,6 +7373,11 @@ async function removeBadTakesFromTimeline() {
       .join('|');
     if (sectionIdsNow !== sectionIdsAtStart) {
       setTranscribeCutStatus('Timeline changed while detecting — nothing removed', 'warning');
+      return;
+    }
+    take = findActiveTake(takeId);
+    if (!take) {
+      setTranscribeCutStatus('Take is no longer on the timeline — nothing removed', 'warning');
       return;
     }
 
@@ -7554,6 +7607,130 @@ if (transcribeCutBtn) {
   transcribeCutBtn.addEventListener('click', () => {
     transcribeAndCutTake().catch((err) => {
       console.error('Transcribe & Cut crashed:', err);
+    });
+  });
+}
+
+/**
+ * One-click AI Edit for the target take: transcribes it first when needed,
+ * then asks the main process for a full edit (content cuts, fillers,
+ * retakes, shaped pauses, screen-aware silences) and replaces the take's
+ * sections with it as a single undo step. Like Transcribe & Cut it edits
+ * from the whole recording, so earlier cuts on this take are replaced, and
+ * every removed passage stays restorable from the transcript panel. Any
+ * failure, or a timeline edit made meanwhile, leaves the timeline as it was.
+ */
+async function aiEditTake() {
+  if (!editorState || editorState.rendering || transcribeCutInFlight) return;
+  const projectSession = getActiveProjectSession();
+
+  let take = resolveTranscribeCutTarget();
+  if (!take) {
+    setTranscribeCutStatus('No take on the timeline to edit', 'warning');
+    return;
+  }
+  const takeId = take.id;
+  const sectionIdsAtStart = editorState.sections
+    .filter((s) => s.takeId === takeId)
+    .map((s) => s.id)
+    .join('|');
+
+  transcribeCutInFlight = true;
+  setTranscribeCutButtonsDisabled(true);
+  const originalLabel = aiEditBtn ? aiEditBtn.textContent : '';
+  const setLabel = (text) => {
+    if (aiEditBtn) aiEditBtn.textContent = text;
+  };
+  setTranscribeCutStatus('', 'neutral');
+  let unsubscribeProgress = () => {};
+  try {
+    if (!Array.isArray(take.transcriptSegments) || take.transcriptSegments.length === 0) {
+      const sources = resolveTranscriptionSources(take);
+      if (sources.length === 0) {
+        setTranscribeCutStatus('This take has no audio to edit', 'warning');
+        return;
+      }
+      setLabel('Transcribing…');
+      const layers = await transcribeTakeLayers(take, sources, projectSession);
+      if (!layers) return;
+      take = layers.take;
+      scheduleProjectSave();
+      if (layers.spokenWords.length === 0) {
+        setTranscribeCutStatus('No speech detected — nothing to edit', 'warning');
+        return;
+      }
+    }
+
+    // The local retake detectors run here and travel as hints, so the LLM
+    // review pass can still keep a "retake" that was deliberate.
+    const retakeRanges = isWordLevelTranscript(take.transcriptSegments)
+      ? detectBadTakes(take.transcriptSegments)
+      : [];
+    setLabel(describeAiEditProgress('analyzing'));
+    unsubscribeProgress = window.electronAPI.onAiEditProgress((stage) =>
+      setLabel(describeAiEditProgress(stage))
+    );
+    const result = await window.electronAPI.planAiEdit(buildAiEditRequest(take, retakeRanges));
+    if (!matchesActiveProjectSession(projectSession) || !editorState) return;
+
+    const sectionIdsNow = editorState.sections
+      .filter((s) => s.takeId === takeId)
+      .map((s) => s.id)
+      .join('|');
+    if (sectionIdsNow !== sectionIdsAtStart) {
+      setTranscribeCutStatus('Timeline changed while editing — no cuts applied', 'warning');
+      return;
+    }
+    take = findActiveTake(takeId);
+    if (!take) {
+      setTranscribeCutStatus('Take is no longer on the timeline — no cuts applied', 'warning');
+      return;
+    }
+
+    const cutSections = buildTakeSectionsFromKeepRanges(
+      result.keepRanges,
+      take.transcriptSegments
+    ).map((section) => ({ ...section, id: generateSectionId(), takeId }));
+    if (cutSections.length === 0) {
+      setTranscribeCutStatus('AI Edit found nothing to keep — no cuts applied', 'warning');
+      return;
+    }
+    // Take-local snapshot before the sections are remapped onto the timeline.
+    const takeLocalSections = cutSections.map((s) => ({ ...s }));
+    const { sections, replacedCount } = replaceTakeSections(
+      editorState.sections,
+      takeId,
+      cutSections
+    );
+    if (replacedCount === 0) {
+      setTranscribeCutStatus('Take is no longer on the timeline — no cuts applied', 'warning');
+      return;
+    }
+
+    pushUndo();
+    editorState.sections = sections;
+    take.sections = takeLocalSections;
+    take.aiEditRemovals = result.removals;
+    refreshTimelineAfterSectionsChange(cutSections[0].id);
+    scheduleProjectSave();
+    const { text, tone } = describeAiEditResult(result);
+    setTranscribeCutStatus(text, tone);
+  } catch (err) {
+    console.error('AI Edit failed:', err);
+    const reason = ipcErrorMessage(err) || (err instanceof Error ? err.message : String(err));
+    setTranscribeCutStatus(`AI Edit failed: ${reason}`, 'error');
+  } finally {
+    unsubscribeProgress();
+    transcribeCutInFlight = false;
+    setTranscribeCutButtonsDisabled(false);
+    setLabel(originalLabel);
+  }
+}
+
+if (aiEditBtn) {
+  aiEditBtn.addEventListener('click', () => {
+    aiEditTake().catch((err) => {
+      console.error('AI Edit crashed:', err);
     });
   });
 }

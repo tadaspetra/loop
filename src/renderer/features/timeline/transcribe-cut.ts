@@ -223,6 +223,19 @@ export function buildSectionLayerTranscripts({
 }
 
 /**
+ * The take with `takeId` in the current take list. Every project save swaps
+ * in fresh take objects, so long-running actions re-resolve their take by id
+ * after each await instead of writing to a reference captured before it.
+ */
+export function findTakeById<T extends { id?: string }>(
+  takes: Array<T | null | undefined> | null | undefined,
+  takeId: string
+): T | null {
+  if (!takeId || !Array.isArray(takes)) return null;
+  return takes.find((take): take is T => !!take && take.id === takeId) ?? null;
+}
+
+/**
  * Picks the take the "Transcribe & Cut" action operates on: the selected
  * section's take when there is one, otherwise the most recently recorded take
  * that still has sections on the timeline.
